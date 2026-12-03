@@ -1,6 +1,7 @@
 // Native audio player service using platform channels instead of just_audio/audio_service
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -55,6 +56,11 @@ class NativeAudioPlayerService extends AudioPlayerService {
   bool _advanceInProgress = false;
 
   Episode? _currentEpisode;
+
+  /// True when [_currentEpisode] was hydrated from disk on cold start so
+  /// [play] knows to load the item into the native player on first tap.
+  bool _restoredWithoutNativeLoad = false;
+  PinepodsEpisode? _restoredPinepodsEpisode;
 
   Timer? _localPositionTimer;
 
@@ -128,6 +134,7 @@ class NativeAudioPlayerService extends AudioPlayerService {
     });
 
     _loadQueue();
+    unawaited(_restoreLastPlayingEpisode());
   }
 
   void _subscribeToEventChannelWithRetry([int attempt = 0]) {
@@ -277,9 +284,25 @@ class NativeAudioPlayerService extends AudioPlayerService {
 
       final audioState = _parseState(state);
 
+      // Ignore passive idle/paused notifications while cold-restored so native
+      // priming never hides the mini-player or resets the saved resume point.
+      if (_restoredWithoutNativeLoad &&
+          audioState != AudioState.playing &&
+          audioState != AudioState.buffering &&
+          audioState != AudioState.error) {
+        return;
+      }
+
       // The next episode is underway (or the user resumed) — end the hand-off.
       if (audioState == AudioState.playing || audioState == AudioState.buffering) {
         _handlingCompletion = false;
+        if (_restoredWithoutNativeLoad) {
+          _restoredWithoutNativeLoad = false;
+          _restoredPinepodsEpisode = null;
+          if (audioState == AudioState.playing && _localPositionTimer == null) {
+            _startLocalPositionSaver();
+          }
+        }
       }
 
       final watch = _startWatch;
@@ -464,6 +487,7 @@ class NativeAudioPlayerService extends AudioPlayerService {
   Future<void> _unloadFinished() async {
     _handlingCompletion = false;
     _stopLocalPositionSaver();
+    unawaited(_clearLastPlayingSnapshot());
     try {
       await platform.invokeMethod('stop');
     } catch (e) {
@@ -504,6 +528,8 @@ class NativeAudioPlayerService extends AudioPlayerService {
     _currentEpisode = episode;
     _currentEpisode!.played = false;
     _actualDurationReported = false;
+    _restoredWithoutNativeLoad = false;
+    _restoredPinepodsEpisode = null;
 
     // Get URI (local file or stream)
     final uri = await _generateEpisodeUri(episode);
@@ -560,19 +586,30 @@ class NativeAudioPlayerService extends AudioPlayerService {
     }
 
     unawaited(_persist(_currentEpisode!));
+    unawaited(_saveLastPlayingSnapshot(_currentEpisode!));
   }
 
   @override
   Future<void> play() async {
     log.info('play');
 
-    // After a failure (or once the track has run out) native has nothing it
-    // can resume, so a plain play() is a silent no-op. Reload instead.
+    // After a failure, once the track has run out, or when hydrated from disk
+    // on cold start, native has no loaded item — reload the current episode.
     final current = _currentEpisode;
     final state = _playingState.valueOrNull;
     if (current != null &&
-        (state == AudioState.error || state == AudioState.stopped || state == AudioState.none)) {
+        (_restoredWithoutNativeLoad ||
+            state == AudioState.error ||
+            state == AudioState.stopped ||
+            state == AudioState.none)) {
       log.info('play: no healthy item loaded (state $state), reloading current episode');
+      final restoredPod = _restoredWithoutNativeLoad ? _restoredPinepodsEpisode : null;
+      if (restoredPod != null && _pinepodsAudioService != null) {
+        _restoredWithoutNativeLoad = false;
+        _restoredPinepodsEpisode = null;
+        await _pinepodsAudioService!.playPinepodsEpisode(pinepodsEpisode: restoredPod, resume: true);
+        return;
+      }
       await playEpisode(episode: current, resume: true);
       return;
     }
@@ -638,6 +675,9 @@ class NativeAudioPlayerService extends AudioPlayerService {
     }
 
     _currentEpisode = null;
+    _restoredWithoutNativeLoad = false;
+    _restoredPinepodsEpisode = null;
+    unawaited(_clearLastPlayingSnapshot());
     _setPlayingState(AudioState.stopped);
   }
 
@@ -1054,6 +1094,7 @@ class NativeAudioPlayerService extends AudioPlayerService {
       ));
 
       await _persist(episode);
+      await _saveLastPlayingSnapshot(episode);
       log.fine('Local position saved: ${position}ms');
     } catch (e) {
       log.severe('Failed to save local position: $e');
@@ -1083,6 +1124,137 @@ class NativeAudioPlayerService extends AudioPlayerService {
   Future<void> _loadQueue() async {
     _queue = await repository.loadQueue();
     _updateQueueState();
+  }
+
+  Future<void> _saveLastPlayingSnapshot(Episode episode) async {
+    try {
+      final podId = _pinepodsAudioService?.currentEpisodeId;
+      final snap = <String, dynamic>{
+        'guid': episode.guid,
+        'pguid': episode.pguid,
+        'downloadState': episode.downloadState.index,
+        'filepath': episode.filepath,
+        'filename': episode.filename,
+        'title': episode.title,
+        'podcast': episode.podcast,
+        'description': episode.description,
+        'imageUrl': episode.imageUrl,
+        'localImagePath': episode.localImagePath,
+        'contentUrl': episode.contentUrl,
+        'link': episode.link,
+        'duration': episode.duration,
+        'position': episode.position,
+        'pubMs': episode.publicationDate?.millisecondsSinceEpoch,
+        if (podId != null && podId > 0) ...{
+          'pinepodsEpisodeId': podId,
+          'pinepodsPodcastId': _pinepodsAudioService?.currentPodcastId,
+          'pinepodsIsYoutube': _pinepodsAudioService?.isYoutube ?? false,
+        },
+      };
+      settingsService.lastPlayingEpisodeJson = jsonEncode(snap);
+    } catch (_) {}
+  }
+
+  Future<void> _clearLastPlayingSnapshot() async {
+    try {
+      settingsService.lastPlayingEpisodeJson = null;
+    } catch (_) {}
+  }
+
+  /// Hydrate the last playing episode in a paused state on startup so the
+  /// mini-player, CarPlay/Android Auto Now Playing, and headset Play button
+  /// resume where the listener left off without having to re-pick the episode.
+  Future<void> _restoreLastPlayingEpisode() async {
+    try {
+      final raw = settingsService.lastPlayingEpisodeJson;
+      if (raw == null || raw.isEmpty || _currentEpisode != null) return;
+
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final dlIndex = (map['downloadState'] as num?)?.toInt() ?? 0;
+      final restored = Episode(
+        guid: (map['guid'] as String?) ?? '',
+        pguid: map['pguid'] as String?,
+        podcast: map['podcast'] as String?,
+        title: map['title'] as String?,
+        description: map['description'] as String?,
+        link: map['link'] as String?,
+        imageUrl: map['imageUrl'] as String?,
+        localImagePath: map['localImagePath'] as String?,
+        contentUrl: map['contentUrl'] as String?,
+        filepath: map['filepath'] as String?,
+        filename: map['filename'] as String?,
+        downloadState: dlIndex >= 0 && dlIndex < DownloadState.values.length
+            ? DownloadState.values[dlIndex]
+            : DownloadState.none,
+        duration: (map['duration'] as num?)?.toInt() ?? 0,
+        position: (map['position'] as num?)?.toInt() ?? 0,
+        publicationDate: (map['pubMs'] as num?) != null
+            ? DateTime.fromMillisecondsSinceEpoch((map['pubMs'] as num).toInt())
+            : null,
+      );
+      if (restored.guid.isEmpty || _currentEpisode != null) return;
+
+      final podId = (map['pinepodsEpisodeId'] as num?)?.toInt();
+      _restoredPinepodsEpisode = (podId != null && podId > 0)
+          ? PinepodsEpisode(
+              podcastName: restored.podcast ?? '',
+              episodeTitle: restored.title ?? '',
+              episodePubDate: restored.publicationDate?.toIso8601String() ?? '',
+              episodeDescription: restored.description ?? '',
+              episodeArtwork: restored.imageUrl ?? '',
+              episodeUrl: restored.contentUrl ?? restored.guid,
+              episodeDuration: (restored.duration / 1000).round(),
+              listenDuration: (restored.position / 1000).round(),
+              episodeId: podId,
+              completed: false,
+              saved: false,
+              queued: false,
+              downloaded: false,
+              isYoutube: map['pinepodsIsYoutube'] == true,
+              podcastId: (map['pinepodsPodcastId'] as num?)?.toInt(),
+              localImagePath: restored.localImagePath,
+            )
+          : null;
+
+      _currentEpisode = restored;
+      _restoredWithoutNativeLoad = true;
+      _setPlayingState(AudioState.pausing);
+      _updateEpisodeState();
+      _updateQueueState();
+
+      final duration = restored.duration;
+      final position = restored.position;
+      _playPosition.add(PositionState(
+        position: Duration(milliseconds: position),
+        length: Duration(milliseconds: duration),
+        percentage: duration > 0 ? ((position / duration) * 100).toInt() : 0,
+        episode: restored,
+        buffering: false,
+        buffered: Duration.zero,
+      ));
+
+      if (Platform.isIOS) {
+        final uri = await _generateEpisodeUri(restored);
+        if (uri != null) {
+          await platform.invokeMethod('primeEpisode', {
+            'url': uri,
+            'startPosition': position,
+            'isLocal': restored.downloadState == DownloadState.downloaded,
+            'speed': settingsService.playbackSpeed,
+            'forwardMs': settingsService.fastForwardInterval * 1000,
+            'backwardMs': settingsService.rewindInterval * 1000,
+            'metadata': {
+              'title': restored.title ?? 'Unknown', // i18n-ignore
+              'artist': restored.podcast ?? 'Unknown', // i18n-ignore
+              'artwork': restored.imageUrl,
+              'duration': restored.duration,
+            },
+          });
+        }
+      }
+    } catch (e) {
+      log.fine('Could not restore last playing episode: $e');
+    }
   }
 
   void _updateQueueState() {
@@ -1199,6 +1371,10 @@ class NativeAudioPlayerService extends AudioPlayerService {
   /// app just reopened): continue the last episode in progress, else the next
   /// in the queue. True once one has started.
   Future<bool> _resumePlaybackForCar() async {
+    if (_currentEpisode != null) {
+      await play();
+      return true;
+    }
     final car = _carApi('resume');
     final pinepodsAudioService = GlobalServices.pinepodsAudioService;
     if (car == null || pinepodsAudioService == null) return false;

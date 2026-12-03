@@ -1,6 +1,7 @@
 import MediaPlayer
 import Foundation
 import UIKit
+import Intents
 
 /// Manages the Now Playing Info Center for lock screen and control center display
 /// Shows podcast artwork, title, artist, and playback progress
@@ -78,20 +79,54 @@ class NowPlayingManager {
 
         NSLog("[NowPlayingManager] Now playing updated: '\(title)' by '\(artist)', duration: \(duration)s, rate: \(playbackRate)")
 
+        if playbackRate > 0 {
+            donatePlayMediaIntent(title: title, artist: artist, imageData: nil)
+        }
+
         // Load artwork asynchronously if URL provided
         if let urlString = artworkUrl,
            !urlString.isEmpty,
-           let url = URL(string: urlString) {
-            loadArtwork(from: url) { [weak self] artwork in
+           let url = (urlString.hasPrefix("/") ? URL(fileURLWithPath: urlString) : URL(string: urlString)) {
+            loadArtwork(from: url) { [weak self] artwork, imageData in
                 if let artwork = artwork {
                     self?.currentArtwork = artwork
                     var info = self?.nowPlayingInfoCenter.nowPlayingInfo ?? [:]
                     info[MPMediaItemPropertyArtwork] = artwork
                     self?.nowPlayingInfoCenter.nowPlayingInfo = info
+                    if playbackRate > 0, let imageData = imageData {
+                        self?.donatePlayMediaIntent(title: title, artist: artist, imageData: imageData)
+                    }
                     NSLog("[NowPlayingManager] Artwork loaded and updated")
                 }
             }
         }
+    }
+
+    /// Donate an INPlayMediaIntent so iOS surfaces the active podcast/episode
+    /// in Control Center, Smart Stack, and AirPods media suggestions.
+    private func donatePlayMediaIntent(title: String, artist: String, imageData: Data?) {
+        let artwork = imageData.map { INImage(imageData: $0) }
+        let episodeItem = INMediaItem(
+            identifier: "\(artist)|\(title)",
+            title: title,
+            type: .podcastEpisode,
+            artwork: artwork
+        )
+        let showContainer = INMediaItem(
+            identifier: artist,
+            title: artist,
+            type: .podcastShow,
+            artwork: artwork
+        )
+        let intent = INPlayMediaIntent(
+            mediaItems: [episodeItem],
+            mediaContainer: showContainer,
+            playShuffled: false,
+            playbackRepeatMode: .none,
+            resumePlayback: true
+        )
+        let interaction = INInteraction(intent: intent, response: nil)
+        interaction.donate(completion: nil)
     }
 
     func updatePlaybackInfo(elapsedTime: Double, playbackRate: Float) {
@@ -119,15 +154,16 @@ class NowPlayingManager {
         NSLog("[NowPlayingManager] Now playing cleared")
     }
 
-    private func loadArtwork(from url: URL, completion: @escaping (MPMediaItemArtwork?) -> Void) {
+    private func loadArtwork(from url: URL, completion: @escaping (MPMediaItemArtwork?, Data?) -> Void) {
         // Check cache first
         let cacheKey = url.absoluteString
         if let cachedImage = artworkCache[cacheKey] {
             let artwork = MPMediaItemArtwork(boundsSize: cachedImage.size) { _ in
                 return cachedImage
             }
+            let cachedData = cachedImage.pngData()
             DispatchQueue.main.async {
-                completion(artwork)
+                completion(artwork, cachedData)
             }
             return
         }
@@ -138,7 +174,7 @@ class NowPlayingManager {
                   let image = UIImage(data: data) else {
                 NSLog("[NowPlayingManager] Failed to load artwork from \(url): \(error?.localizedDescription ?? "unknown error")")
                 DispatchQueue.main.async {
-                    completion(nil)
+                    completion(nil, nil)
                 }
                 return
             }
@@ -159,7 +195,7 @@ class NowPlayingManager {
             }
 
             DispatchQueue.main.async {
-                completion(artwork)
+                completion(artwork, data)
             }
         }.resume()
     }

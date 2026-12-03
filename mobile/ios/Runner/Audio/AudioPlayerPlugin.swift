@@ -98,6 +98,9 @@ public class AudioPlayerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         case "playEpisode":
             handlePlayEpisode(call, player: player, result: result)
 
+        case "primeEpisode":
+            handlePrimeEpisode(call, player: player, result: result)
+
         case "play":
             player.play()
             result(nil)
@@ -203,6 +206,29 @@ public class AudioPlayerPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         }
 
         player.playEpisode(
+            url: url,
+            startPosition: startPosition,
+            isLocal: isLocal,
+            metadata: metadata,
+            speed: speed
+        )
+        result(nil)
+    }
+
+    private func handlePrimeEpisode(_ call: FlutterMethodCall, player: PinepodsAudioPlayer, result: @escaping FlutterResult) {
+        guard let args = call.arguments as? [String: Any],
+              let url = args["url"] as? String else {
+            result(FlutterError(code: "INVALID_ARGS", message: "URL required", details: nil))
+            return
+        }
+        let startPosition = args["startPosition"] as? Int ?? 0
+        let isLocal = args["isLocal"] as? Bool ?? false
+        let metadata = args["metadata"] as? [String: Any]
+        let speed = (args["speed"] as? Double).map { Float($0) }
+        if let forwardMs = args["forwardMs"] as? Int, let backwardMs = args["backwardMs"] as? Int {
+            player.setSkipIntervals(forwardMs: forwardMs, backwardMs: backwardMs)
+        }
+        player.primeEpisode(
             url: url,
             startPosition: startPosition,
             isLocal: isLocal,

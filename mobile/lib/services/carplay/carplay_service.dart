@@ -530,7 +530,18 @@ class CarPlayService {
             }
           }
         } catch (e) {
-          log.warning('Failed to get home data: $e');
+          log.warning('Failed to get home data for CarPlay, falling back to local downloads: $e');
+          final downloads = await repository.findDownloads();
+          final playingId = _playingEpisodeId;
+          bool listed(Episode d) =>
+              (playingId != null && d.guid == 'pinepods_$playingId') ||
+              episodes.any((e) => e.guid == d.guid);
+          // Surface started downloads first, then remaining on-device episodes.
+          final started = downloads.where((d) => !d.played && d.position > 0 && !listed(d));
+          final unstarted = downloads.where((d) => !d.played && d.position == 0 && !listed(d));
+          for (final d in [...started, ...unstarted].take(10 - episodes.length)) {
+            episodes.add(d);
+          }
         }
       }
 
