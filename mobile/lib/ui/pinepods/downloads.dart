@@ -1,9 +1,12 @@
 // lib/ui/pinepods/downloads.dart
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
 import 'package:pinepods_mobile/bloc/podcast/podcast_bloc.dart';
 import 'package:pinepods_mobile/entities/pinepods_episode.dart';
 import 'package:pinepods_mobile/entities/episode.dart';
+import 'package:pinepods_mobile/services/network/connectivity_service.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/ui/pinepods/download_activity.dart';
 import 'package:pinepods_mobile/ui/pinepods/action_queue.dart';
@@ -79,6 +82,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
 
   bool _isLoadingServerSummary = false;
   bool _isLoadingLocalDownloads = false;
+  int _loadGeneration = 0;
   String? _errorMessage;
 
   Set<String> _expandedPodcasts = {};
@@ -101,6 +105,27 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
     _loadSortPreference();
     _loadDownloads();
     _searchController.addListener(_onSearchChanged);
+    ConnectivityService.instance.addListener(_onConnectivityChanged);
+  }
+
+  void _onConnectivityChanged() {
+    if (!mounted) return;
+    if (ConnectivityService.instance.isOffline &&
+        _isLoadingServerSummary &&
+        _serverPodcastSummaries.isEmpty) {
+      ++_loadGeneration;
+      setState(() {
+        _isLoadingServerSummary = false;
+        _errorMessage = 'offline'; // i18n-ignore
+      });
+    } else if (!ConnectivityService.instance.isOffline &&
+        !_isLoadingServerSummary &&
+        _errorMessage != null) {
+      setState(() {
+        _errorMessage = null;
+      });
+      unawaited(_loadServerDownloadSummary(forceNetwork: true));
+    }
   }
 
   Future<void> _loadSortPreference() async {
@@ -170,6 +195,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
 
   @override
   void dispose() {
+    ConnectivityService.instance.removeListener(_onConnectivityChanged);
     _searchController.dispose();
     super.dispose();
   }
@@ -224,14 +250,24 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
     return a.compareTo(b);
   }
 
-  Future<void> _loadDownloads() async {
-    await Future.wait([
-      _loadServerDownloadSummary(),
-      _loadLocalDownloads(),
-    ]);
+  Future<void> _loadDownloads({bool forceNetwork = false}) async {
+    // Load local downloads immediately without waiting for the server summary
+    // so on-device episodes appear right away even when offline.
+    unawaited(_loadServerDownloadSummary(forceNetwork: forceNetwork));
+    await _loadLocalDownloads();
   }
 
-  Future<void> _loadServerDownloadSummary() async {
+  Future<void> _loadServerDownloadSummary({bool forceNetwork = false}) async {
+    final loadGeneration = ++_loadGeneration;
+    if (!forceNetwork && ConnectivityService.instance.isOffline) {
+      if (!mounted) return;
+      setState(() {
+        _isLoadingServerSummary = false;
+        _errorMessage = 'offline'; // i18n-ignore
+      });
+      return;
+    }
+    if (!mounted) return;
     setState(() {
       _isLoadingServerSummary = true;
       _errorMessage = null;
@@ -251,17 +287,20 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
 
         final summaries = await _pinepodsService.getPodcastDownloadSummary(settings.pinepodsUserId!);
 
+        if (!mounted || loadGeneration != _loadGeneration) return;
         setState(() {
           _serverPodcastSummaries = summaries;
           _isLoadingServerSummary = false;
         });
       } else {
+        if (!mounted || loadGeneration != _loadGeneration) return;
         setState(() {
           _isLoadingServerSummary = false;
         });
       }
     } catch (e) {
       log.severe('Error loading server download summary: $e');
+      if (!mounted || loadGeneration != _loadGeneration) return;
       setState(() {
         _errorMessage = L.of(context)!.failed_to_load_server_downloads(e.toString());
         _isLoadingServerSummary = false;
@@ -868,11 +907,11 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
           currentLocalDownloadsByPodcast = _groupLocalEpisodesByPodcast(currentLocalDownloads);
         }
 
-        final isLoading = _isLoadingServerSummary ||
-                         _isLoadingLocalDownloads ||
-                         (localDownloadsState is BlocLoadingState);
+        final isLoadingLocal = (_isLoadingLocalDownloads ||
+                               (localDownloadsState is BlocLoadingState)) &&
+                               currentLocalDownloadsByPodcast.isEmpty;
 
-        if (isLoading) {
+        if (isLoadingLocal) {
           return const SliverFillRemaining(
             hasScrollBody: false,
             child: Center(child: PlatformProgressIndicator()),
@@ -882,7 +921,9 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
         _filterLocalDownloads(currentLocalDownloadsByPodcast);
 
         if (_errorMessage != null) {
-          if (_errorMessage!.isServerConnectionError) {
+          if (_errorMessage!.isServerConnectionError ||
+              ConnectivityService.instance.isOffline ||
+              _filteredLocalDownloadsByPodcast.isNotEmpty) {
             return _buildOfflineDownloadsView(_filteredLocalDownloadsByPodcast);
           } else {
             return SliverFillRemaining(
@@ -899,7 +940,10 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
                       style: Theme.of(context).textTheme.bodyLarge,
                     ),
                     const SizedBox(height: 16),
-                    ElevatedButton(onPressed: _loadDownloads, child: Text(L.of(context)!.retry)),
+                    ElevatedButton(
+                      onPressed: () => _loadDownloads(forceNetwork: true),
+                      child: Text(L.of(context)!.retry),
+                    ),
                   ],
                 ),
               ),
@@ -911,7 +955,7 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
         final showServer = _typeFilter == DownloadTypeFilter.all || _typeFilter == DownloadTypeFilter.serverOnly;
         final visibleServer = showServer ? _serverPodcastSummaries : <PodcastDownloadSummary>[];
         final hasVisibleLocal = showLocal && _filteredLocalDownloadsByPodcast.isNotEmpty;
-        final hasVisibleServer = visibleServer.isNotEmpty;
+        final hasVisibleServer = visibleServer.isNotEmpty || (showServer && _isLoadingServerSummary);
         final hasActiveFilters = _searchQuery.isNotEmpty || _typeFilter != DownloadTypeFilter.all;
 
         if (!hasVisibleLocal && !hasVisibleServer) {
@@ -1066,7 +1110,8 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
           ..._flattenLocalDownloads(_filteredLocalDownloadsByPodcast).map(_buildLocalEpisodeCard),
         ],
 
-        if (serverSummaries.isNotEmpty) ...[
+        if (serverSummaries.isNotEmpty ||
+            (_typeFilter != DownloadTypeFilter.localOnly && _isLoadingServerSummary)) ...[
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
             child: Row(
@@ -1080,7 +1125,13 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
               ],
             ),
           ),
-          ...serverSummaries.map((summary) => _buildServerPodcastDropdown(summary)).toList(),
+          if (_isLoadingServerSummary && serverSummaries.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 24),
+              child: Center(child: PlatformProgressIndicator()),
+            )
+          else
+            ...serverSummaries.map((summary) => _buildServerPodcastDropdown(summary)).toList(),
         ],
 
         const SizedBox(height: 100),
@@ -1178,8 +1229,9 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
                 ),
                 TextButton(
                   onPressed: () {
+                    ConnectivityService.instance.refresh();
                     setState(() { _errorMessage = null; });
-                    _loadDownloads();
+                    _loadDownloads(forceNetwork: true);
                   },
                   style: TextButton.styleFrom(foregroundColor: warn),
                   child: Text(L.of(context)!.retry),

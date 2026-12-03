@@ -403,14 +403,34 @@ class _PinepodsHomePageState extends State<PinepodsHomePage> with WidgetsBinding
     });
   }
 
-  /// Switch the bottom-nav selection to the Downloads tab, if the user has it
-  /// enabled. No-op when Downloads has been removed from [bottomBarOrder].
+  /// Switch the bottom-nav selection to the Downloads tab, or push Downloads
+  /// onto the tab navigator when removed from [bottomBarOrder].
   void _openDownloadsTab() {
     final pager = Provider.of<PagerBloc>(context, listen: false);
     final order = Provider.of<SettingsBloc>(context, listen: false).currentSettings.bottomBarOrder;
     final idx = order.indexOf('Downloads');
     if (idx >= 0) {
       pager.changePage(idx);
+      return;
+    }
+
+    void pushDownloads() {
+      if (!mounted) return;
+      final nav = _tabNavigatorKey.currentState ?? Navigator.of(context);
+      nav.push(
+        MaterialPageRoute<void>(
+          builder: (context) => Scaffold(
+            appBar: AppBar(title: Text(L.of(context)!.downloads)),
+            body: const CustomScrollView(slivers: [Downloads()]),
+          ),
+        ),
+      );
+    }
+
+    if (_tabNavigatorKey.currentState != null) {
+      pushDownloads();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => pushDownloads());
     }
   }
 
@@ -655,8 +675,15 @@ class _PinepodsHomePageState extends State<PinepodsHomePage> with WidgetsBinding
         audioBloc.transitionLifecycleState(LifecycleState.resume);
 
         // A suspended app can miss the connectivity event that normally drains
-        // the outbox, so retry whenever we come back to the foreground.
-        GlobalServices.offlineActionQueue?.flush();
+        // the outbox or marks a VPN/Tailscale tunnel reachable again, so
+        // re-probe reachability on foreground resume and flush once reachable.
+        unawaited(
+          ConnectivityService.instance.refresh().then((_) {
+            if (!ConnectivityService.instance.isOffline) {
+              GlobalServices.offlineActionQueue?.flush();
+            }
+          }),
+        );
 
         final settings = Provider.of<SettingsBloc>(context, listen: false).currentSettings;
         DownloadCleanupService.run(
