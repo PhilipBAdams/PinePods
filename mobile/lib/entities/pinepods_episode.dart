@@ -69,7 +69,7 @@ class PinepodsEpisode {
 
   /// A copy that resumes from [listenDuration] seconds (e.g. a cross-device
   /// handoff carrying the source's live position instead of the stored one).
-  PinepodsEpisode withListenDuration(int? listenDuration) {
+  PinepodsEpisode withListenDuration(int? listenDuration, {bool? completed}) {
     return PinepodsEpisode(
       podcastName: podcastName,
       episodeTitle: episodeTitle,
@@ -80,7 +80,7 @@ class PinepodsEpisode {
       episodeDuration: episodeDuration,
       listenDuration: listenDuration,
       episodeId: episodeId,
-      completed: completed,
+      completed: completed ?? this.completed,
       saved: saved,
       queued: queued,
       downloaded: downloaded,
