@@ -3,10 +3,30 @@ import MediaPlayer
 import Foundation
 import UIKit
 import Flutter
+import Intents
 
 /// Core audio player using AVPlayer for native iOS playback
 /// Handles audio session, playback controls, and position tracking
 class PinepodsAudioPlayer: NSObject {
+    static let lastPlayingDefaultsKey = "com.pinepods.lastPlayingEpisode"
+    static weak var shared: PinepodsAudioPlayer?
+    private static var pendingPlayFromIntent = false
+
+    @discardableResult
+    static func handleUserActivity(_ userActivity: NSUserActivity) -> Bool {
+        guard userActivity.interaction?.intent is INPlayMediaIntent ||
+              userActivity.activityType == "INPlayMediaIntent" else { return false }
+        NSLog("[PinepodsAudioPlayer] Resuming playback from INPlayMediaIntent suggestion")
+        DispatchQueue.main.async {
+            if let player = shared {
+                player.play()
+            } else {
+                pendingPlayFromIntent = true
+            }
+        }
+        return true
+    }
+
     private var player: AVPlayer?
     private var playerItem: AVPlayerItem?
     private var eventSink: FlutterEventSink?
@@ -58,9 +78,15 @@ class PinepodsAudioPlayer: NSObject {
         // Initialize synchronously but on the main thread
         // The plugin already defers creation, so we can setup directly here
         NSLog("[PinepodsAudioPlayer] Initializing...")
+        PinepodsAudioPlayer.shared = self
         setupAudioSession()
         setupPlayer()
         setupRemoteCommands()
+        restoreLastPlayingSnapshot()
+        if Self.pendingPlayFromIntent {
+            Self.pendingPlayFromIntent = false
+            play()
+        }
         NSLog("[PinepodsAudioPlayer] Initialization complete")
     }
 
@@ -447,6 +473,7 @@ class PinepodsAudioPlayer: NSObject {
         setSkipRanges([])
 
         self.currentMetadata = metadata
+        persistLastPlayingSnapshot()
 
         // Handle both remote URLs and local file paths
         var audioUrl: URL?
@@ -614,18 +641,88 @@ class PinepodsAudioPlayer: NSObject {
         }
     }
 
+    /// Prime Now Playing and `lastRequest` in a paused state without starting
+    /// playback, so hardware Play on AirPods, CarPlay, or Lock Screen resumes
+    /// the last episode immediately after cold launch.
+    func primeEpisode(url: String, startPosition: Int, isLocal: Bool, metadata: [String: Any]?, speed: Float? = nil) {
+        // Never clobber an already loaded or loading episode.
+        guard player?.currentItem == nil && !loadInFlight else { return }
+        ensureSetupComplete()
+        lastRequest = (url: url, isLocal: isLocal)
+        lastKnownPositionMs = startPosition
+        currentMetadata = metadata
+        if let speed = speed { playbackIntent.setRate(speed) }
+        persistLastPlayingSnapshot()
+
+        if let meta = metadata {
+            let title = meta["title"] as? String ?? "Unknown"
+            let artist = meta["artist"] as? String ?? "Unknown"
+            let artworkUrl = meta["artwork"] as? String
+            let duration = (meta["duration"] as? Int).map { Double($0) / 1000.0 } ?? 0
+            let elapsed = Double(startPosition) / 1000.0
+            nowPlayingManager?.updateNowPlaying(
+                title: title,
+                artist: artist,
+                artworkUrl: artworkUrl,
+                duration: duration,
+                playbackRate: 0.0,
+                elapsedTime: elapsed
+            )
+        }
+    }
+
+    private func persistLastPlayingSnapshot() {
+        guard let request = lastRequest else { return }
+        var dict: [String: Any] = [
+            "url": request.url,
+            "isLocal": request.isLocal,
+            "positionMs": lastKnownPositionMs,
+            "speed": playbackIntent.rate,
+        ]
+        if let meta = currentMetadata {
+            if let title = meta["title"] as? String { dict["title"] = title }
+            if let artist = meta["artist"] as? String { dict["artist"] = artist }
+            if let artwork = meta["artwork"] as? String { dict["artwork"] = artwork }
+            if let duration = meta["duration"] as? Int { dict["duration"] = duration }
+        }
+        UserDefaults.standard.set(dict, forKey: Self.lastPlayingDefaultsKey)
+    }
+
+    private func restoreLastPlayingSnapshot() {
+        guard lastRequest == nil,
+              let dict = UserDefaults.standard.dictionary(forKey: Self.lastPlayingDefaultsKey),
+              let url = dict["url"] as? String, !url.isEmpty else { return }
+        let isLocal = dict["isLocal"] as? Bool ?? false
+        let positionMs = dict["positionMs"] as? Int ?? 0
+        let speed = (dict["speed"] as? NSNumber)?.floatValue
+        var meta: [String: Any] = [:]
+        if let title = dict["title"] as? String { meta["title"] = title }
+        if let artist = dict["artist"] as? String { meta["artist"] = artist }
+        if let artwork = dict["artwork"] as? String { meta["artwork"] = artwork }
+        if let duration = dict["duration"] as? Int { meta["duration"] = duration }
+
+        primeEpisode(
+            url: url,
+            startPosition: positionMs,
+            isLocal: isLocal,
+            metadata: meta.isEmpty ? nil : meta,
+            speed: speed
+        )
+    }
+
     func pause() {
         playbackIntent.pause()
         NSLog("[PinepodsAudioPlayer] pause")
         let currentMs = getCurrentPosition()
         if currentMs > 0 { lastKnownPositionMs = currentMs }
         player?.pause()
+        persistLastPlayingSnapshot()
         // Always emit state to Flutter: CoreMedia often pauses AVPlayer before
         // route-change/pause runs, making player.pause() a KVO no-op.
         if player?.currentItem != nil {
             sendPlaybackStateEvent()
         } else {
-            let elapsedSeconds = Double(currentMs > 0 ? currentMs : lastKnownPositionMs) / 1000.0
+            let elapsedSeconds = Double(lastKnownPositionMs) / 1000.0
             nowPlayingManager?.updatePlaybackInfo(elapsedTime: elapsedSeconds, playbackRate: 0.0)
         }
         assert(playbackIntent.isConsistent(playerPaused: player?.timeControlStatus == .paused))
@@ -635,6 +732,7 @@ class PinepodsAudioPlayer: NSObject {
         playbackIntent.stop()
         lastRequest = nil
         loadInFlight = false
+        UserDefaults.standard.removeObject(forKey: Self.lastPlayingDefaultsKey)
         NSLog("[PinepodsAudioPlayer] stop")
         player?.pause()
         player?.replaceCurrentItem(with: nil)
@@ -643,6 +741,8 @@ class PinepodsAudioPlayer: NSObject {
 
     func seek(toMilliseconds milliseconds: Int) {
         NSLog("[PinepodsAudioPlayer] seek to \(milliseconds)ms")
+        lastKnownPositionMs = milliseconds
+        persistLastPlayingSnapshot()
         let time = CMTime(value: CMTimeValue(milliseconds), timescale: 1000)
         player?.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             DispatchQueue.main.async { self?.updateNowPlayingPlaybackInfo() }

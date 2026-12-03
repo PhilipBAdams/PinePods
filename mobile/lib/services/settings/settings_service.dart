@@ -154,4 +154,9 @@ abstract class SettingsService {
 
   List<String> get bottomBarOrder;
   set bottomBarOrder(List<String> value);
+
+  /// Serialized JSON snapshot of the last active episode so cold launches can
+  /// restore Now Playing metadata and resume on Play.
+  String? get lastPlayingEpisodeJson => null;
+  set lastPlayingEpisodeJson(String? value) {}
 }

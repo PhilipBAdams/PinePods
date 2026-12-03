@@ -420,6 +420,18 @@ class MobileSettingsService extends SettingsService {
   }
 
   @override
+  String? get lastPlayingEpisodeJson => _sharedPreferences.getString('pinepods_last_playing_episode');
+
+  @override
+  set lastPlayingEpisodeJson(String? value) {
+    if (value == null) {
+      _sharedPreferences.remove('pinepods_last_playing_episode');
+    } else {
+      _sharedPreferences.setString('pinepods_last_playing_episode', value);
+    }
+  }
+
+  @override
   AppSettings? settings;
 
   @override
