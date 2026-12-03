@@ -3,6 +3,7 @@ import Flutter
 import flutter_downloader
 import AVFoundation
 import MediaPlayer
+import Intents
 
 @main
 @objc class AppDelegate: FlutterAppDelegate {
@@ -38,13 +39,39 @@ import MediaPlayer
         UIApplication.shared.beginReceivingRemoteControlEvents()
         NSLog("[AppDelegate] Remote control events enabled")
 
-        // Set up placeholder now playing info so CarPlay recognizes us as an audio app
+        // Pre-populate Now Playing with the last playing episode when available
+        // so CarPlay Dashboard and AirPods show real episode metadata from cold start.
         var nowPlayingInfo = [String: Any]()
-        nowPlayingInfo[MPMediaItemPropertyTitle] = "PinePods"
-        nowPlayingInfo[MPMediaItemPropertyArtist] = "Podcast Player"
+        if let saved = UserDefaults.standard.dictionary(forKey: PinepodsAudioPlayer.lastPlayingDefaultsKey),
+           let title = saved["title"] as? String, !title.isEmpty {
+            let artist = saved["artist"] as? String ?? "PinePods"
+            let durationSec = (saved["duration"] as? Int).map { Double($0) / 1000.0 } ?? 0
+            let elapsedSec = Double(saved["positionMs"] as? Int ?? 0) / 1000.0
+            nowPlayingInfo[MPMediaItemPropertyTitle] = title
+            nowPlayingInfo[MPMediaItemPropertyArtist] = artist
+            nowPlayingInfo[MPMediaItemPropertyAlbumTitle] = artist
+            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = durationSec
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedSec
+            nowPlayingInfo[MPMediaItemPropertyMediaType] = MPMediaType.podcast.rawValue
+        } else {
+            nowPlayingInfo[MPMediaItemPropertyTitle] = "PinePods"
+            nowPlayingInfo[MPMediaItemPropertyArtist] = "Podcast Player"
+        }
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
-        NSLog("[AppDelegate] Placeholder now playing info set")
+        MPNowPlayingInfoCenter.default().playbackState = .paused
+        NSLog("[AppDelegate] Initial now playing info configured")
+    }
+
+    override func application(
+        _ application: UIApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void
+    ) -> Bool {
+        if PinepodsAudioPlayer.handleUserActivity(userActivity) {
+            return true
+        }
+        return super.application(application, continue: userActivity, restorationHandler: restorationHandler)
     }
 }
 

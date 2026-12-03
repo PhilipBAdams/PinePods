@@ -29,5 +29,13 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         window?.rootViewController = controller
         window?.makeKeyAndVisible()
+
+        for activity in connectionOptions.userActivities {
+            _ = PinepodsAudioPlayer.handleUserActivity(activity)
+        }
+    }
+
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        _ = PinepodsAudioPlayer.handleUserActivity(userActivity)
     }
 }
