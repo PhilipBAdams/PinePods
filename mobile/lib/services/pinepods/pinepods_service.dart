@@ -39,6 +39,11 @@ class PinepodsService {
 
   final http.Client _client;
   final Duration _timeout;
+  bool? _lastRequestFailedToConnect;
+
+  /// True when the most recent HTTP transport call threw before receiving an
+  /// HTTP response, distinguishing offline failures from 4xx/5xx rejections.
+  bool? get lastRequestFailedToConnect => _lastRequestFailedToConnect;
 
   /// [client] and [timeout] are only ever overridden in tests - production
   /// code always uses the no-arg constructor, sharing [_sharedClient]. Not
@@ -49,20 +54,31 @@ class PinepodsService {
       : _client = client ?? _sharedClient,
         _timeout = timeout ?? _defaultTimeout;
 
+  Future<http.Response> _send(Future<http.Response> Function() request) async {
+    try {
+      final response = await request().timeout(_timeout);
+      _lastRequestFailedToConnect = false;
+      return response;
+    } catch (_) {
+      _lastRequestFailedToConnect = true;
+      rethrow;
+    }
+  }
+
   Future<http.Response> _get(Uri url, {Map<String, String>? headers}) {
-    return _client.get(url, headers: headers).timeout(_timeout);
+    return _send(() => _client.get(url, headers: headers));
   }
 
   Future<http.Response> _post(Uri url, {Map<String, String>? headers, Object? body}) {
-    return _client.post(url, headers: headers, body: body).timeout(_timeout);
+    return _send(() => _client.post(url, headers: headers, body: body));
   }
 
   Future<http.Response> _put(Uri url, {Map<String, String>? headers, Object? body}) {
-    return _client.put(url, headers: headers, body: body).timeout(_timeout);
+    return _send(() => _client.put(url, headers: headers, body: body));
   }
 
   Future<http.Response> _delete(Uri url, {Map<String, String>? headers, Object? body}) {
-    return _client.delete(url, headers: headers, body: body).timeout(_timeout);
+    return _send(() => _client.delete(url, headers: headers, body: body));
   }
 
   // Method to initialize with existing credentials

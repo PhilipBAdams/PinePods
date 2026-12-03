@@ -11,7 +11,9 @@ import 'package:pinepods_mobile/ui/widgets/draggable_queue_episode_card.dart';
 import 'package:pinepods_mobile/ui/pinepods/episode_details.dart';
 import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
 import 'package:pinepods_mobile/ui/utils/position_utils.dart';
+import 'package:pinepods_mobile/services/error_handling_service.dart';
 import 'package:pinepods_mobile/services/global_services.dart';
+import 'package:pinepods_mobile/services/offline/offline_action_queue.dart';
 import 'package:provider/provider.dart';
 import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
 import 'package:pinepods_mobile/ui/widgets/soft_ui.dart';
@@ -64,8 +66,18 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
       GlobalServices.setCredentials(settings.pinepodsServer!, settings.pinepodsApiKey!);
       final userId = settings.pinepodsUserId!;
 
-      final episodes = await _pinepodsService.getQueuedEpisodes(userId);
-      
+      final outbox = GlobalServices.offlineActionQueue;
+      List<PinepodsEpisode> episodes;
+      try {
+        episodes = outbox != null
+            ? await outbox.fetchAndCacheQueue(userId, _pinepodsService)
+            : await _pinepodsService.getQueuedEpisodes(userId);
+      } catch (e) {
+        final cached = await outbox?.getCachedQueue(userId) ?? const [];
+        if (cached.isEmpty && !e.toString().isServerConnectionError) rethrow;
+        episodes = cached;
+      }
+
       // Enrich episodes with best available positions (local vs server)
       final enrichedEpisodes = await PositionUtils.enrichEpisodesWithBestPositions(
         context,
@@ -73,12 +85,12 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
         episodes,
         userId,
       );
-      
+
       setState(() {
         _episodes = enrichedEpisodes;
         _isLoading = false;
       });
-      
+
       // After loading episodes, check their local download status
       await LocalDownloadUtils.loadLocalDownloadStatuses(context, enrichedEpisodes);
     } catch (e) {
@@ -138,18 +150,28 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
       }
 
       _pinepodsService.setCredentials(settings.pinepodsServer!, settings.pinepodsApiKey!);
+      final outbox = GlobalServices.offlineActionQueue;
+      if (outbox != null) {
+        final res = await outbox.reorderQueue(userId, _episodes, _pinepodsService);
+        if (res == QueueMutationResult.synced) {
+          _syncQueueDownloads();
+        } else if (res == QueueMutationResult.queuedOffline) {
+          _showSnackBar(L.current.reordered_queue_sync_when_online, Colors.blueGrey);
+        } else {
+          _showSnackBar(L.current.failed_to_update_queue_order, Colors.red);
+          await _loadQueuedEpisodes();
+        }
+        return;
+      }
       final success = await _pinepodsService.reorderQueue(userId, reorderItems);
-
       if (!success) {
         _showSnackBar(L.current.failed_to_update_queue_order, Colors.red);
-        // Reload to restore original order if API call fails
         await _loadQueuedEpisodes();
       } else {
         _syncQueueDownloads();
       }
     } catch (e) {
       _showSnackBar(L.current.error_updating_queue_order(e.toString()), Colors.red);
-      // Reload to restore original order if API call fails
       await _loadQueuedEpisodes();
     }
   }
@@ -430,41 +452,56 @@ class _PinepodsQueueState extends State<PinepodsQueue> {
     }
 
     _pinepodsService.setCredentials(settings.pinepodsServer!, settings.pinepodsApiKey!);
-
-    try {
-      bool success;
-      if (episode.queued) {
-        success = await _pinepodsService.removeQueuedEpisode(
-          episode.episodeId,
-          userId,
-          episode.isYoutube,
-        );
-        if (success) {
-          // REMOVE the episode from the list since it's no longer queued
-          setState(() {
+    final outbox = GlobalServices.offlineActionQueue;
+    if (outbox != null) {
+      final res = episode.queued
+          ? await outbox.unqueueEpisode(episode.episodeId, userId, episode.isYoutube, _pinepodsService)
+          : await outbox.queueEpisode(episode, userId, _pinepodsService);
+      if (res != QueueMutationResult.failed) {
+        setState(() {
+          if (episode.queued) {
             _episodes.removeAt(episodeIndex);
-          });
-          _showSnackBar(L.current.removed_from_queue, Colors.orange);
+          } else {
+            _episodes[episodeIndex] = _updateEpisodeProperty(episode, queued: true);
+          }
+        });
+        if (res == QueueMutationResult.synced) {
+          _showSnackBar(
+            episode.queued ? L.current.removed_from_queue : L.current.added_to_queue_excl,
+            episode.queued ? Colors.orange : Colors.green,
+          );
           _syncQueueDownloads();
+        } else {
+          _showSnackBar(
+            episode.queued ? L.current.unqueued_sync_when_online : L.current.queued_sync_when_online,
+            Colors.blueGrey,
+          );
         }
       } else {
-        // This shouldn't happen since all episodes here are already queued
-        // But just in case, we'll handle it
-        success = await _pinepodsService.queueEpisode(
-          episode.episodeId,
-          userId,
-          episode.isYoutube,
-        );
-        if (success) {
-          setState(() {
-            _episodes[episodeIndex] = _updateEpisodeProperty(episode, queued: true);
-          });
-          _showSnackBar(L.current.added_to_queue_excl, Colors.green);
-          _syncQueueDownloads();
-        }
+        _showSnackBar(L.current.failed_to_update_queue, Colors.red);
       }
+      _hideContextMenu();
+      return;
+    }
 
-      if (!success) {
+    try {
+      final success = episode.queued
+          ? await _pinepodsService.removeQueuedEpisode(episode.episodeId, userId, episode.isYoutube)
+          : await _pinepodsService.queueEpisode(episode.episodeId, userId, episode.isYoutube);
+      if (success) {
+        setState(() {
+          if (episode.queued) {
+            _episodes.removeAt(episodeIndex);
+          } else {
+            _episodes[episodeIndex] = _updateEpisodeProperty(episode, queued: true);
+          }
+        });
+        _showSnackBar(
+          episode.queued ? L.current.removed_from_queue : L.current.added_to_queue_excl,
+          episode.queued ? Colors.orange : Colors.green,
+        );
+        _syncQueueDownloads();
+      } else {
         _showSnackBar(L.current.failed_to_update_queue, Colors.red);
       }
     } catch (e) {

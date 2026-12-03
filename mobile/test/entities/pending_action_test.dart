@@ -94,6 +94,8 @@ void main() {
         PendingActionType.saveEpisode: 'Save episode',
         PendingActionType.removeSaved: 'Remove saved episode',
         PendingActionType.queue: 'Add to queue',
+        PendingActionType.unqueue: 'Remove from queue',
+        PendingActionType.reorderQueue: 'Reorder queue',
         PendingActionType.addHistory: 'Add to history',
       };
 
