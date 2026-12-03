@@ -13,6 +13,8 @@ enum PendingActionType {
   saveEpisode,
   removeSaved,
   queue,
+  unqueue,
+  reorderQueue,
   addHistory,
 }
 
@@ -140,6 +142,10 @@ class PendingAction {
         return L.current.action_remove_saved;
       case PendingActionType.queue:
         return L.current.action_add_to_queue;
+      case PendingActionType.unqueue:
+        return L.current.action_remove_from_queue;
+      case PendingActionType.reorderQueue:
+        return L.current.action_reorder_queue;
       case PendingActionType.addHistory:
         return L.current.action_add_to_history;
     }

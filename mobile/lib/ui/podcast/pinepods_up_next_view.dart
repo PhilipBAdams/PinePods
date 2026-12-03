@@ -2,7 +2,9 @@
 import 'package:flutter/material.dart';
 import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
 import 'package:pinepods_mobile/entities/pinepods_episode.dart';
+import 'package:pinepods_mobile/services/error_handling_service.dart';
 import 'package:pinepods_mobile/services/global_services.dart';
+import 'package:pinepods_mobile/services/offline/offline_action_queue.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/services/audio/audio_player_service.dart';
 import 'package:pinepods_mobile/ui/widgets/draggable_queue_episode_card.dart';
@@ -105,7 +107,17 @@ class _PinepodsUpNextViewState extends State<PinepodsUpNextView> {
         settings.pinepodsApiKey!,
       );
 
-      final episodes = await _pinepodsService.getQueuedEpisodes(settings.pinepodsUserId!);
+      final outbox = GlobalServices.offlineActionQueue;
+      List<PinepodsEpisode> episodes;
+      try {
+        episodes = outbox != null
+            ? await outbox.fetchAndCacheQueue(settings.pinepodsUserId!, _pinepodsService)
+            : await _pinepodsService.getQueuedEpisodes(settings.pinepodsUserId!);
+      } catch (e) {
+        final cached = await outbox?.getCachedQueue(settings.pinepodsUserId!) ?? const [];
+        if (cached.isEmpty && !e.toString().isServerConnectionError) rethrow;
+        episodes = cached;
+      }
       final audio = GlobalServices.pinepodsAudioService;
       bool isPlaying(PinepodsEpisode e) =>
           e.episodeId == audio?.currentEpisodeId && e.isYoutube == audio?.isYoutube;
@@ -156,19 +168,35 @@ class _PinepodsUpNextViewState extends State<PinepodsUpNextView> {
         return;
       }
 
-      final success = await _pinepodsService.reorderQueue(userId, reorderItems);
+      final fullQueue = [if (_playing != null) _playing!, ..._queuedEpisodes];
+      final outbox = GlobalServices.offlineActionQueue;
+      if (outbox != null) {
+        final res = await outbox.reorderQueue(userId, fullQueue, _pinepodsService);
+        if (res == QueueMutationResult.queuedOffline && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(L.current.reordered_queue_sync_when_online)),
+          );
+        } else if (res == QueueMutationResult.failed && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(L.current.failed_to_update_queue_order)),
+          );
+          await _loadQueue();
+        }
+        return;
+      }
 
+      final success = await _pinepodsService.reorderQueue(userId, reorderItems);
       if (!success) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(L.current.failed_to_update_queue_order)),
         );
-        await _loadQueue(); // Reload to restore original order
+        await _loadQueue();
       }
     } catch (e) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(L.current.error_updating_queue(e.toString()))),
       );
-      await _loadQueue(); // Reload to restore original order
+      await _loadQueue();
     }
   }
 
@@ -195,6 +223,33 @@ class _PinepodsUpNextViewState extends State<PinepodsUpNextView> {
     }
 
     try {
+      final outbox = GlobalServices.offlineActionQueue;
+      if (outbox != null) {
+        final res = await outbox.unqueueEpisode(
+          episode.episodeId,
+          userId,
+          episode.isYoutube,
+          _pinepodsService,
+        );
+        if (res != QueueMutationResult.failed) {
+          setState(() => _queuedEpisodes.removeAt(index));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                res == QueueMutationResult.queuedOffline
+                    ? L.current.unqueued_sync_when_online
+                    : L.current.removed_from_queue,
+              ),
+            ),
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(L.current.failed_to_remove_from_queue)),
+          );
+        }
+        return;
+      }
+
       final success = await _pinepodsService.removeQueuedEpisode(
         episode.episodeId,
         userId,
@@ -205,6 +260,11 @@ class _PinepodsUpNextViewState extends State<PinepodsUpNextView> {
         setState(() {
           _queuedEpisodes.removeAt(index);
         });
+        await GlobalServices.offlineActionQueue?.removeFromCachedQueue(
+          userId,
+          episode.episodeId,
+          episode.isYoutube,
+        );
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(L.current.removed_from_queue)),
         );
@@ -214,9 +274,20 @@ class _PinepodsUpNextViewState extends State<PinepodsUpNextView> {
         );
       }
     } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(L.current.error_removing_from_queue(e.toString()))),
-      );
+      final outbox = GlobalServices.offlineActionQueue;
+      if (outbox != null) {
+        setState(() {
+          _queuedEpisodes.removeAt(index);
+        });
+        await outbox.enqueueUnqueueEpisode(episode.episodeId, userId, episode.isYoutube);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(L.current.unqueued_sync_when_online)),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(L.current.error_removing_from_queue(e.toString()))),
+        );
+      }
     }
   }
 

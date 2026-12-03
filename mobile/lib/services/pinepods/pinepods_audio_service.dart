@@ -806,6 +806,7 @@ class PinepodsAudioService {
     );
 
     _completedEpisodes.add((episodeId: episodeId, isYoutube: _isYoutube));
+    unawaited(_actionQueue?.removeFromCachedQueue(userId, episodeId, _isYoutube));
     // Through the outbox with the positions, so it arrives in order and
     // survives being offline.
     final now = DateTime.now();
@@ -941,13 +942,23 @@ class PinepodsAudioService {
     if (!_settingsBloc.currentSettings.autoPlayQueue) return null;
     try {
       final queued = await _pinepodsService.getQueuedEpisodes(userId);
+      unawaited(_actionQueue?.saveCachedQueue(userId, queued));
       for (final ep in queued) {
         if (ep.episodeId != episodeId && !ep.completed) {
           return (episode: ep, playlistId: null, skipQueue: false, fromQueue: true);
         }
       }
+      return null;
     } catch (e) {
-      log.warning('Could not read the queue for the next episode: $e');
+      log.warning('Could not read the queue for the next episode, trying local cache: $e');
+      final cached = await _actionQueue?.getCachedQueue(userId) ?? const [];
+      for (final ep in cached) {
+        if (ep.episodeId == episodeId || ep.completed) continue;
+        final local = await _audioPlayerService.findDownloadedEpisode(ep.episodeId);
+        if (local != null) {
+          return (episode: ep, playlistId: null, skipQueue: false, fromQueue: true);
+        }
+      }
     }
     return null;
   }

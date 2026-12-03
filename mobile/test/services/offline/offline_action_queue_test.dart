@@ -15,6 +15,7 @@ import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/services/pinepods/progress_tracker.dart';
 import 'package:pinepods_mobile/services/settings/settings_service.dart';
 
+import '../../support/factories.dart';
 import '../../support/in_memory_repository.dart';
 
 class MockSettingsService extends Mock implements SettingsService {}
@@ -283,6 +284,56 @@ void main() {
       await pumpEventQueue();
 
       expect((await pending()).single.position, 10);
+    });
+  });
+
+  group('offline play queue', () {
+    test('retains cached queue and applies offline queue, unqueue, and coalesced reorder', () async {
+      final ep1 = buildPinepodsEpisode(episodeId: 101, episodeTitle: 'First', queued: true);
+      final ep2 = buildPinepodsEpisode(episodeId: 202, episodeTitle: 'Second', queued: true);
+      final ep3 = buildPinepodsEpisode(episodeId: 303, episodeTitle: 'Third');
+
+      await queue.saveCachedQueue(42, [ep1, ep2]);
+      await queue.enqueueQueueEpisode(ep3, 42, position: 'top');
+      expect((await queue.getCachedQueue(42)).map((e) => e.episodeId), [303, 101, 202]);
+
+      await queue.enqueueUnqueueEpisode(101, 42, false);
+      expect((await queue.getCachedQueue(42)).map((e) => e.episodeId), [303, 202]);
+
+      // Two offline reorders coalesce into a single pending reorderQueue action.
+      await queue.enqueueReorderQueue(42, [ep3, ep2]);
+      await queue.enqueueReorderQueue(42, [ep2, ep3]);
+      expect((await queue.getCachedQueue(42)).map((e) => e.episodeId), [202, 303]);
+
+      online();
+      server = (_) async => http.Response('{"detail": "ok"}', 200);
+      await queue.flush();
+
+      expect(await pending(), isEmpty);
+      expect(requests.map((r) => r.url.path), [
+        '/api/data/queue_pod',
+        '/api/data/remove_queued_pod',
+        '/api/data/reorder_queue',
+      ]);
+      expect((jsonDecode(requests[0].body) as Map)['position'], 'top');
+      expect((jsonDecode(requests[2].body) as Map)['episodes'], [
+        {'episode_id': 202, 'is_youtube': false},
+        {'episode_id': 303, 'is_youtube': false},
+      ]);
+    });
+
+    test('reorderQueue enqueues offline when transport fails but rejects HTTP 500', () async {
+      final ep1 = buildPinepodsEpisode(episodeId: 101, queued: true);
+      final ep2 = buildPinepodsEpisode(episodeId: 202, queued: true);
+      queue.pinepodsService.setCredentials('https://pods.example.com', 'key');
+
+      server = (_) async => http.Response('error', 500);
+      expect(await queue.reorderQueue(42, [ep2, ep1], queue.pinepodsService), QueueMutationResult.failed);
+      expect(await pending(), isEmpty);
+
+      server = (_) => Future.error(Exception('SocketException'));
+      expect(await queue.reorderQueue(42, [ep2, ep1], queue.pinepodsService), QueueMutationResult.queuedOffline);
+      expect((await pending()).single.type, PendingActionType.reorderQueue);
     });
   });
 }

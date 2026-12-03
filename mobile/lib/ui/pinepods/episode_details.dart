@@ -26,6 +26,7 @@ import 'package:pinepods_mobile/ui/widgets/lazy_network_image.dart';
 import 'package:pinepods_mobile/ui/widgets/soft_ui.dart';
 import 'package:pinepods_mobile/ui/widgets/pinepods_episode_card.dart' show humanDuration;
 import 'package:pinepods_mobile/services/global_services.dart';
+import 'package:pinepods_mobile/services/offline/offline_action_queue.dart';
 import 'package:provider/provider.dart';
 import 'package:pinepods_mobile/services/audio/audio_player_service.dart';
 import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
@@ -540,35 +541,40 @@ class _PinepodsEpisodeDetailsState extends State<PinepodsEpisodeDetails> {
       return;
     }
 
-    try {
-      bool success;
-      if (_episode!.queued) {
-        success = await _pinepodsService.removeQueuedEpisode(
-          _episode!.episodeId,
-          userId,
-          _episode!.isYoutube,
-        );
-        if (success) {
-          setState(() {
-            _episode = _updateEpisodeProperty(_episode!, queued: false);
-          });
-          _showSnackBar(L.current.removed_from_queue, Colors.orange);
+    if (settings.pinepodsServer != null && settings.pinepodsApiKey != null) {
+      _pinepodsService.setCredentials(settings.pinepodsServer!, settings.pinepodsApiKey!);
+    }
+    final outbox = GlobalServices.offlineActionQueue;
+    if (outbox != null && _episode != null) {
+      final wasQueued = _episode!.queued;
+      final res = wasQueued
+          ? await outbox.unqueueEpisode(_episode!.episodeId, userId, _episode!.isYoutube, _pinepodsService)
+          : await outbox.queueEpisode(_episode!, userId, _pinepodsService);
+      if (res != QueueMutationResult.failed) {
+        setState(() => _episode = _updateEpisodeProperty(_episode!, queued: !wasQueued));
+        if (res == QueueMutationResult.synced) {
+          _showSnackBar(wasQueued ? L.current.removed_from_queue : L.current.added_to_queue_excl,
+              wasQueued ? Colors.orange : Colors.green);
+        } else {
+          _showSnackBar(wasQueued ? L.current.unqueued_sync_when_online : L.current.queued_sync_when_online,
+              Colors.blueGrey);
         }
       } else {
-        success = await _pinepodsService.queueEpisode(
-          _episode!.episodeId,
-          userId,
-          _episode!.isYoutube,
-        );
-        if (success) {
-          setState(() {
-            _episode = _updateEpisodeProperty(_episode!, queued: true);
-          });
-          _showSnackBar(L.current.added_to_queue_excl, Colors.green);
-        }
+        _showSnackBar(L.current.failed_to_update_queue, Colors.red);
       }
+      return;
+    }
 
-      if (!success) {
+    try {
+      final wasQueued = _episode!.queued;
+      final success = wasQueued
+          ? await _pinepodsService.removeQueuedEpisode(_episode!.episodeId, userId, _episode!.isYoutube)
+          : await _pinepodsService.queueEpisode(_episode!.episodeId, userId, _episode!.isYoutube);
+      if (success) {
+        setState(() => _episode = _updateEpisodeProperty(_episode!, queued: !wasQueued));
+        _showSnackBar(wasQueued ? L.current.removed_from_queue : L.current.added_to_queue_excl,
+            wasQueued ? Colors.orange : Colors.green);
+      } else {
         _showSnackBar(L.current.failed_to_update_queue, Colors.red);
       }
     } catch (e) {
