@@ -568,15 +568,18 @@ class CarPlayService {
   }
 
   /// The server queue minus the playing episode and finished ones, in queue
-  /// order. The queue lives on the server; the local queue is no longer used.
+  /// order, falling back to the locally cached queue when offline.
   Future<List<PinepodsEpisode>> _loadUpNext() async {
     if (!_isReady) return [];
+    final userId = settingsService.pinepodsUserId!;
     try {
-      final queue = await pinepodsService!.getQueuedEpisodes(settingsService.pinepodsUserId!);
+      final queue = await pinepodsService!.getQueuedEpisodes(userId);
+      unawaited(GlobalServices.offlineActionQueue?.saveCachedQueue(userId, queue));
       return upNextFrom(queue, playingEpisodeId: _playingEpisodeId, limit: _upNextRowLimit);
     } catch (e) {
-      log.warning('Failed to load Up Next: $e');
-      return [];
+      log.warning('Failed to load Up Next from server, trying local cache: $e');
+      final cached = await GlobalServices.offlineActionQueue?.getCachedQueue(userId) ?? const [];
+      return upNextFrom(cached, playingEpisodeId: _playingEpisodeId, limit: _upNextRowLimit);
     }
   }
 
@@ -632,17 +635,25 @@ class CarPlayService {
     FlutterCarplay.push(template: template, animated: true);
 
     if (!_isReady) return;
+    final userId = settingsService.pinepodsUserId!;
+    List<PinepodsEpisode> queue = const [];
     try {
-      final queue = await pinepodsService!.getQueuedEpisodes(settingsService.pinepodsUserId!);
-      final items = queue.take(50).map((ep) => _createEpisodeItem(_convertPinepodsEpisode(ep))).toList();
+      queue = await pinepodsService!.getQueuedEpisodes(userId);
+      unawaited(GlobalServices.offlineActionQueue?.saveCachedQueue(userId, queue));
+    } catch (e) {
+      log.warning('Failed to load queue from server, trying local cache: $e');
+      queue = await GlobalServices.offlineActionQueue?.getCachedQueue(userId) ?? const [];
+    }
+    final items = queue.take(50).map((ep) => _createEpisodeItem(_convertPinepodsEpisode(ep))).toList();
 
+    try {
       await _flutterCarplay.updateListTemplateSections(
         elementId: template.uniqueId,
         sections: items.isEmpty ? [] : [CPListSection(items: items)],
       );
       log.info('Loaded ${items.length} queue items');
     } catch (e) {
-      log.warning('Failed to load queue: $e');
+      log.warning('Failed to update CarPlay queue template: $e');
     }
   }
 

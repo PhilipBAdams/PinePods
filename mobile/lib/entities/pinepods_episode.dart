@@ -64,6 +64,7 @@ class PinepodsEpisode {
       podcastId: json['Podcastid'] ?? json['podcastid'],
       listenDate: json['listendate'],
       saveDate: json['savedate'],
+      localImagePath: json['local_image_path'] as String?,
     );
   }
 
@@ -109,6 +110,9 @@ class PinepodsEpisode {
       'downloaded': downloaded,
       'is_youtube': isYoutube,
       'podcastid': podcastId,
+      'listendate': listenDate,
+      'savedate': saveDate,
+      'local_image_path': localImagePath,
     };
   }
 

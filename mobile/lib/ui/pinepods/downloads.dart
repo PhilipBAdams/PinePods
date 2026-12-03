@@ -18,6 +18,7 @@ import 'package:pinepods_mobile/ui/pinepods/podcast_nav.dart';
 import 'package:pinepods_mobile/ui/widgets/platform_progress_indicator.dart';
 import 'package:pinepods_mobile/services/error_handling_service.dart';
 import 'package:pinepods_mobile/services/global_services.dart';
+import 'package:pinepods_mobile/services/offline/offline_action_queue.dart';
 import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
 import 'package:pinepods_mobile/ui/utils/player_utils.dart';
 import 'package:pinepods_mobile/ui/pinepods/episode_details.dart';
@@ -595,16 +596,33 @@ class _PinepodsDownloadsState extends State<PinepodsDownloads> {
   }) async {
     final userId = _requireUserId();
     if (userId == null) return;
+    final wasQueued = episode.queued;
+    final outbox = GlobalServices.offlineActionQueue;
+    if (outbox != null) {
+      final res = wasQueued
+          ? await outbox.unqueueEpisode(episode.episodeId, userId, episode.isYoutube, _pinepodsService)
+          : await outbox.queueEpisode(episode, userId, _pinepodsService, position: position);
+      if (res != QueueMutationResult.failed) {
+        onUpdated(_updateEpisodeFlags(episode, queued: !wasQueued));
+        if (res == QueueMutationResult.synced) {
+          _showSnackBar(wasQueued ? L.current.removed_from_queue : L.current.added_to_queue_excl,
+              wasQueued ? Colors.orange : Colors.green);
+        } else {
+          _showSnackBar(wasQueued ? L.current.unqueued_sync_when_online : L.current.queued_sync_when_online,
+              Colors.blueGrey);
+        }
+      } else {
+        _showSnackBar(L.current.failed_to_update_queue, Colors.red);
+      }
+      return;
+    }
     try {
-      final wasQueued = episode.queued;
       final success = wasQueued
-          ? await _pinepodsService.removeQueuedEpisode(
-              episode.episodeId, userId, episode.isYoutube)
-          : await _pinepodsService.queueEpisode(
-              episode.episodeId, userId, episode.isYoutube, position: position);
+          ? await _pinepodsService.removeQueuedEpisode(episode.episodeId, userId, episode.isYoutube)
+          : await _pinepodsService.queueEpisode(episode.episodeId, userId, episode.isYoutube, position: position);
       if (success) {
         onUpdated(_updateEpisodeFlags(episode, queued: !wasQueued));
-        _showSnackBar(wasQueued ? 'Removed from queue' : L.current.added_to_queue_excl,
+        _showSnackBar(wasQueued ? L.current.removed_from_queue : L.current.added_to_queue_excl,
             wasQueued ? Colors.orange : Colors.green);
       } else {
         _showSnackBar(L.current.failed_to_update_queue, Colors.red);

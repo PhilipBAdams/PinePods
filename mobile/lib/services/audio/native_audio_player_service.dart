@@ -18,8 +18,10 @@ import 'package:pinepods_mobile/services/carplay/carplay_service.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_audio_service.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/services/global_services.dart';
+import 'package:pinepods_mobile/services/network/connectivity_service.dart';
 import 'package:pinepods_mobile/services/settings/settings_service.dart';
 import 'package:pinepods_mobile/state/queue_event_state.dart';
+import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
 import 'package:rxdart/rxdart.dart';
 
 class NativeAudioPlayerService extends AudioPlayerService {
@@ -1290,8 +1292,21 @@ class NativeAudioPlayerService extends AudioPlayerService {
   Future<List<Map<String, dynamic>>> _getDownloadsForCar() => _carList('Downloads',
       (api, userId) async => (await api.getServerDownloads(userId)).map(_pinepodsEpisodeToCarMap).toList());
 
-  Future<List<Map<String, dynamic>>> _getQueueForCar() => _carList('Queue',
-      (api, userId) async => (await api.getQueuedEpisodes(userId)).map(_pinepodsEpisodeToCarMap).toList());
+  Future<List<Map<String, dynamic>>> _getQueueForCar() => _carList('Queue', (api, userId) async { // i18n-ignore
+        final outbox = GlobalServices.offlineActionQueue;
+        if (outbox == null) {
+          return (await api.getQueuedEpisodes(userId)).map(_pinepodsEpisodeToCarMap).toList();
+        }
+        if (ConnectivityService.instance.isOffline) {
+          return (await outbox.getCachedQueue(userId)).map(_pinepodsEpisodeToCarMap).toList();
+        }
+        try {
+          final queue = await outbox.fetchAndCacheQueue(userId, api);
+          return queue.map(_pinepodsEpisodeToCarMap).toList();
+        } catch (_) {
+          return (await outbox.getCachedQueue(userId)).map(_pinepodsEpisodeToCarMap).toList();
+        }
+      });
 
   Future<List<Map<String, dynamic>>> _getSavedForCar() => _carList('Saved',
       (api, userId) async => (await api.getSavedEpisodes(userId)).map(_pinepodsEpisodeToCarMap).toList());
@@ -1338,15 +1353,30 @@ class NativeAudioPlayerService extends AudioPlayerService {
       });
 
   Future<void> _playFromMediaIdForCar(String guid) async {
-    // Car media ids are "pinepods_<episodeId>".
-    final episodeId = guid.startsWith('pinepods_') ? int.tryParse(guid.replaceFirst('pinepods_', '')) : null;
-    if (episodeId == null) {
+    // Car media ids are "pinepods_<episodeId>" (or legacy "pinepods_<id>_<ts>").
+    final episodeId = LocalDownloadUtils.episodeIdFromGuid(guid);
+    if (episodeId <= 0) {
       log.warning('Invalid car media id: $guid');
       return;
     }
-    final car = _carApi('playback');
     final pinepodsAudioService = GlobalServices.pinepodsAudioService;
-    if (car == null || pinepodsAudioService == null) return;
+    if (pinepodsAudioService == null) return;
+
+    final local = await findDownloadedEpisode(episodeId);
+    if (local != null) {
+      try {
+        await pinepodsAudioService.playPinepodsEpisode(
+          pinepodsEpisode: LocalDownloadUtils.toPinepodsEpisode(local),
+          resume: true,
+        );
+      } catch (e) {
+        log.severe('Error playing local download from media ID: $e');
+      }
+      return;
+    }
+
+    final car = _carApi('playback');
+    if (car == null) return;
 
     try {
       final episode = await car.api.getEpisodeMetadata(episodeId, car.userId);

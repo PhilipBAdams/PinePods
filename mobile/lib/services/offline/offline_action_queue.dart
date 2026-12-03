@@ -1,14 +1,20 @@
 // lib/services/offline/offline_action_queue.dart
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:logging/logging.dart';
 import 'package:pinepods_mobile/entities/pending_action.dart';
+import 'package:pinepods_mobile/entities/pinepods_episode.dart';
 import 'package:pinepods_mobile/repository/repository.dart';
+import 'package:pinepods_mobile/services/network/connectivity_service.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
 import 'package:pinepods_mobile/services/pinepods/progress_tracker.dart';
 import 'package:pinepods_mobile/services/settings/settings_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+enum QueueMutationResult { synced, queuedOffline, failed }
 
 /// Durable "outbox" for episode interactions (progress, completion, save,
 /// queue, history). Every interaction is written here first and removed only
@@ -47,6 +53,13 @@ class OfflineActionQueue {
   /// Serialises changes to progress entries so two reports for one episode
   /// can't both read the entry before either writes it.
   Future<void> _progressLock = Future.value();
+
+  /// In-memory mirror of the per-user queue snapshot (also persisted to
+  /// SharedPreferences when available) so offline playback, CarPlay, and queue
+  /// screens retain and mutate the play queue without a server round-trip.
+  final Map<int, List<PinepodsEpisode>> _cachedQueues = {};
+
+  static String _queuePrefsKey(int userId) => 'pinepods_cached_queue_$userId';
 
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
 
@@ -160,6 +173,226 @@ class OfflineActionQueue {
 
   Future<void> enqueueSimple(PendingActionType type, int episodeId, int userId, bool isYoutube) =>
       enqueue(PendingAction(type: type, episodeId: episodeId, userId: userId, isYoutube: isYoutube));
+
+  /// Persist the latest ordered play queue locally for offline browsing,
+  /// reordering, and end-of-episode auto-advance.
+  Future<void> saveCachedQueue(int userId, List<PinepodsEpisode> episodes) async {
+    final copy = List<PinepodsEpisode>.unmodifiable(
+      episodes.map((e) => PinepodsEpisode.fromJson({...e.toJson(), 'queued': true})),
+    );
+    _cachedQueues[userId] = copy;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        _queuePrefsKey(userId),
+        jsonEncode(copy.map((e) => e.toJson()).toList()),
+      );
+    } catch (_) {
+      // Headless unit tests without platform channels still use _cachedQueues.
+    }
+  }
+
+  /// Read the locally cached play queue for [userId].
+  Future<List<PinepodsEpisode>> getCachedQueue(int userId) async {
+    final mem = _cachedQueues[userId];
+    if (mem != null) return List<PinepodsEpisode>.from(mem);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_queuePrefsKey(userId));
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
+        final loaded = decoded.map(PinepodsEpisode.fromJson).toList();
+        _cachedQueues[userId] = List<PinepodsEpisode>.unmodifiable(loaded);
+        return loaded;
+      }
+    } catch (_) {}
+    return <PinepodsEpisode>[];
+  }
+
+  /// Fetch the server queue (flushing pending actions first) and refresh the
+  /// local cache when no unsent queue mutations remain; throws on network error
+  /// so callers can decide whether to show an offline banner alongside
+  /// [getCachedQueue].
+  Future<List<PinepodsEpisode>> fetchAndCacheQueue(int userId, PinepodsService api) async {
+    await flush();
+    final episodes = await api.getQueuedEpisodes(userId);
+    final pending = await repository.getPendingActions();
+    final hasUnsentQueueEdits = pending.any(
+      (a) =>
+          a.userId == userId &&
+          (a.type == PendingActionType.queue ||
+              a.type == PendingActionType.unqueue ||
+              a.type == PendingActionType.reorderQueue),
+    );
+    if (!hasUnsentQueueEdits) {
+      await saveCachedQueue(userId, episodes);
+    }
+    return episodes;
+  }
+
+  /// Remove an episode from the cached queue (e.g. on completion or unqueue).
+  Future<void> removeFromCachedQueue(int userId, int episodeId, bool isYoutube) async {
+    final current = await getCachedQueue(userId);
+    final next = current.where((e) => !(e.episodeId == episodeId && e.isYoutube == isYoutube)).toList();
+    if (next.length != current.length) {
+      await saveCachedQueue(userId, next);
+    }
+  }
+
+  /// Add [episode] to the local cached queue and queue the server mutation in
+  /// the durable outbox.
+  Future<void> enqueueQueueEpisode(
+    PinepodsEpisode episode,
+    int userId, {
+    String? position,
+  }) async {
+    final current = await getCachedQueue(userId);
+    final filtered = current
+        .where((e) => !(e.episodeId == episode.episodeId && e.isYoutube == episode.isYoutube))
+        .toList();
+    final queuedCopy = PinepodsEpisode.fromJson({...episode.toJson(), 'queued': true});
+    if (position == 'top') {
+      filtered.insert(0, queuedCopy);
+    } else {
+      filtered.add(queuedCopy);
+    }
+    await saveCachedQueue(userId, filtered);
+    await enqueue(PendingAction(
+      type: PendingActionType.queue,
+      episodeId: episode.episodeId,
+      userId: userId,
+      isYoutube: episode.isYoutube,
+      payload: {if (position != null) 'position': position},
+    ));
+  }
+
+  /// Remove an episode from the local cached queue and queue the server removal.
+  Future<void> enqueueUnqueueEpisode(int episodeId, int userId, bool isYoutube) async {
+    await removeFromCachedQueue(userId, episodeId, isYoutube);
+    await enqueueSimple(PendingActionType.unqueue, episodeId, userId, isYoutube);
+  }
+
+  /// Update the local cached queue order and coalesce any pending reorder action
+  /// for [userId] so offline drags send only the final order on reconnect.
+  Future<void> enqueueReorderQueue(int userId, List<PinepodsEpisode> orderedEpisodes) async {
+    await saveCachedQueue(userId, orderedEpisodes);
+    final payload = {
+      'episodes': orderedEpisodes
+          .map((e) => {'episode_id': e.episodeId, 'is_youtube': e.isYoutube})
+          .toList(),
+    };
+    final existing = (await repository.getPendingActions()).where(
+      (a) => a.type == PendingActionType.reorderQueue && a.userId == userId && a.id != null,
+    );
+    for (final old in existing) {
+      await repository.deletePendingAction(old.id!);
+    }
+    await enqueue(PendingAction(
+      type: PendingActionType.reorderQueue,
+      episodeId: orderedEpisodes.isEmpty ? 0 : orderedEpisodes.first.episodeId,
+      userId: userId,
+      payload: payload,
+    ));
+  }
+
+  /// Try queueing [episode] on [api], falling back to the offline outbox when
+  /// offline or when the HTTP connection fails.
+  Future<QueueMutationResult> queueEpisode(
+    PinepodsEpisode episode,
+    int userId,
+    PinepodsService api, {
+    String? position,
+  }) async {
+    if (ConnectivityService.instance.isOffline) {
+      await enqueueQueueEpisode(episode, userId, position: position);
+      return QueueMutationResult.queuedOffline;
+    }
+    try {
+      final ok = await api.queueEpisode(episode.episodeId, userId, episode.isYoutube, position: position);
+      if (ok) {
+        final current = await getCachedQueue(userId);
+        final filtered = current
+            .where((e) => !(e.episodeId == episode.episodeId && e.isYoutube == episode.isYoutube))
+            .toList();
+        final queuedCopy = PinepodsEpisode.fromJson({...episode.toJson(), 'queued': true});
+        if (position == 'top') {
+          filtered.insert(0, queuedCopy);
+        } else {
+          filtered.add(queuedCopy);
+        }
+        await saveCachedQueue(userId, filtered);
+        return QueueMutationResult.synced;
+      }
+      if (api.lastRequestFailedToConnect == true) {
+        await enqueueQueueEpisode(episode, userId, position: position);
+        return QueueMutationResult.queuedOffline;
+      }
+      return QueueMutationResult.failed;
+    } catch (_) {
+      await enqueueQueueEpisode(episode, userId, position: position);
+      return QueueMutationResult.queuedOffline;
+    }
+  }
+
+  /// Try removing an episode from the server queue, falling back to the outbox
+  /// when offline or when the HTTP connection fails.
+  Future<QueueMutationResult> unqueueEpisode(
+    int episodeId,
+    int userId,
+    bool isYoutube,
+    PinepodsService api,
+  ) async {
+    if (ConnectivityService.instance.isOffline) {
+      await enqueueUnqueueEpisode(episodeId, userId, isYoutube);
+      return QueueMutationResult.queuedOffline;
+    }
+    try {
+      final ok = await api.removeQueuedEpisode(episodeId, userId, isYoutube);
+      if (ok) {
+        await removeFromCachedQueue(userId, episodeId, isYoutube);
+        return QueueMutationResult.synced;
+      }
+      if (api.lastRequestFailedToConnect == true) {
+        await enqueueUnqueueEpisode(episodeId, userId, isYoutube);
+        return QueueMutationResult.queuedOffline;
+      }
+      return QueueMutationResult.failed;
+    } catch (_) {
+      await enqueueUnqueueEpisode(episodeId, userId, isYoutube);
+      return QueueMutationResult.queuedOffline;
+    }
+  }
+
+  /// Try reordering the server queue, falling back to a coalesced outbox
+  /// reorder when offline or when [PinepodsService.reorderQueue] fails to connect.
+  Future<QueueMutationResult> reorderQueue(
+    int userId,
+    List<PinepodsEpisode> orderedEpisodes,
+    PinepodsService api,
+  ) async {
+    if (ConnectivityService.instance.isOffline) {
+      await enqueueReorderQueue(userId, orderedEpisodes);
+      return QueueMutationResult.queuedOffline;
+    }
+    final items = orderedEpisodes
+        .map((e) => (episodeId: e.episodeId, isYoutube: e.isYoutube))
+        .toList();
+    try {
+      final ok = await api.reorderQueue(userId, items);
+      if (ok) {
+        await saveCachedQueue(userId, orderedEpisodes);
+        return QueueMutationResult.synced;
+      }
+      if (api.lastRequestFailedToConnect == true) {
+        await enqueueReorderQueue(userId, orderedEpisodes);
+        return QueueMutationResult.queuedOffline;
+      }
+      return QueueMutationResult.failed;
+    } catch (_) {
+      await enqueueReorderQueue(userId, orderedEpisodes);
+      return QueueMutationResult.queuedOffline;
+    }
+  }
 
   /// Progress for an episode that has not reached the server yet, or null.
   /// Resume uses it: what was heard on this device and not yet sent is newer
@@ -346,7 +579,27 @@ class OfflineActionQueue {
         _require(await pinepodsService.removeSavedEpisode(a.episodeId, a.userId, a.isYoutube));
         break;
       case PendingActionType.queue:
-        _require(await pinepodsService.queueEpisode(a.episodeId, a.userId, a.isYoutube));
+        _require(await pinepodsService.queueEpisode(
+          a.episodeId,
+          a.userId,
+          a.isYoutube,
+          position: a.payload['position'] as String?,
+        ));
+        break;
+      case PendingActionType.unqueue:
+        _require(await pinepodsService.removeQueuedEpisode(a.episodeId, a.userId, a.isYoutube));
+        break;
+      case PendingActionType.reorderQueue:
+        final raw = (a.payload['episodes'] as List?) ?? const [];
+        final items = raw
+            .whereType<Map>()
+            .map((m) => (
+                  episodeId: (m['episode_id'] as int?) ?? 0,
+                  isYoutube: (m['is_youtube'] as bool?) ?? false,
+                ))
+            .where((item) => item.episodeId > 0)
+            .toList();
+        _require(await pinepodsService.reorderQueue(a.userId, items));
         break;
     }
   }

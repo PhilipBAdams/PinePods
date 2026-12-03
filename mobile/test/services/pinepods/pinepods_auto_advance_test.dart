@@ -7,16 +7,21 @@ import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
 import 'package:pinepods_mobile/entities/app_settings.dart';
 import 'package:pinepods_mobile/entities/episode.dart';
 import 'package:pinepods_mobile/services/audio/audio_player_service.dart';
+import 'package:pinepods_mobile/services/offline/offline_action_queue.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_audio_service.dart';
 import 'package:pinepods_mobile/services/pinepods/pinepods_service.dart';
+import 'package:pinepods_mobile/services/settings/settings_service.dart';
 import 'package:rxdart/rxdart.dart';
 
 import '../../support/factories.dart';
 import '../../support/fakes.dart';
+import '../../support/in_memory_repository.dart';
 
 class MockPinepodsService extends Mock implements PinepodsService {}
 
 class MockSettingsBloc extends Mock implements SettingsBloc {}
+
+class MockSettingsService extends Mock implements SettingsService {}
 
 void main() {
   late MockAudioPlayerService audio;
@@ -49,6 +54,8 @@ void main() {
         )).thenAnswer((_) async {});
     when(() => api.setCredentials(any(), any())).thenReturn(null);
     when(() => api.getPodcastIdFromEpisode(any(), any(), any())).thenAnswer((_) async => 7);
+    when(() => api.getStreamUrl(any(), any(), isYoutube: any(named: 'isYoutube'), isLocal: any(named: 'isLocal')))
+        .thenReturn('https://pods.example/api/data/stream/101');
     when(() => api.fetchPodcasting2Data(any(), any())).thenAnswer((_) async => null);
     when(() => api.getPlayEpisodeDetails(any(), any(), any())).thenAnswer(
       (_) async => PlayEpisodeDetails(playbackSpeed: 1.0, startSkip: 0, endSkip: 0),
@@ -193,5 +200,32 @@ void main() {
 
     expect(await service.handleEpisodeCompleted(), isTrue);
     expect(started().title, 'Next in podcast');
+  });
+
+  test('offline completion advances to the next locally downloaded episode in cached queue', () async {
+    final mockSettingsService = MockSettingsService();
+    when(() => mockSettingsService.pinepodsServer).thenReturn(null);
+    when(() => mockSettingsService.pinepodsApiKey).thenReturn(null);
+    final outbox = OfflineActionQueue(
+      repository: newInMemoryRepository(),
+      pinepodsService: api,
+      settingsService: mockSettingsService,
+    );
+    service.setActionQueue(outbox);
+
+    // Cached queue has 101 (finishing), 202 (not downloaded), 303 (downloaded locally).
+    await outbox.saveCachedQueue(42, [
+      buildPinepodsEpisode(episodeId: 101, episodeTitle: 'Episode 101', queued: true),
+      buildPinepodsEpisode(episodeId: 202, episodeTitle: 'Episode 202', queued: true),
+      buildPinepodsEpisode(episodeId: 303, episodeTitle: 'Episode 303', queued: true),
+    ]);
+    when(() => api.getQueuedEpisodes(any())).thenThrow(Exception('offline'));
+    when(() => audio.findDownloadedEpisode(202)).thenAnswer((_) async => null);
+    when(() => audio.findDownloadedEpisode(303)).thenAnswer(
+      (_) async => buildEpisode(guid: 'pinepods_303')..filepath = '/tmp',
+    );
+
+    expect(await service.handleEpisodeCompleted(), isTrue);
+    expect(started().title, 'Episode 303');
   });
 }
