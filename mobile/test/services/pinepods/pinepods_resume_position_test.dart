@@ -61,6 +61,8 @@ void main() {
         .thenAnswer((_) async {});
     when(() => audio.setPlaybackSpeed(any())).thenAnswer((_) async {});
     when(() => api.getPodcastIdFromEpisode(any(), any(), any())).thenAnswer((_) async => 7);
+    when(() => api.getStreamUrl(any(), any(), isYoutube: any(named: 'isYoutube'), isLocal: any(named: 'isLocal')))
+        .thenReturn('https://pods.example/api/data/stream/101');
     when(() => api.fetchPodcasting2Data(any(), any())).thenAnswer((_) async => null);
     when(() => api.getPlayEpisodeDetails(any(), any(), any())).thenAnswer(
       (_) async => PlayEpisodeDetails(playbackSpeed: 1.0, startSkip: 0, endSkip: 0),
@@ -170,5 +172,37 @@ void main() {
 
     expect(await queue.pendingPosition(101, false), isNull);
     expect(await queue.pendingPosition(101, true), 50);
+  });
+
+  test('local download resumes from its saved row position when outbox has already flushed', () async {
+    when(() => audio.findDownloadedEpisode(any())).thenAnswer(
+      (_) async => buildEpisode(guid: 'pinepods_101', position: 245000)..filepath = '/tmp',
+    );
+
+    await service.playPinepodsEpisode(pinepodsEpisode: buildPinepodsEpisode(listenDuration: 60));
+
+    expect(playedEpisode().position, 245000);
+  });
+
+  test('newer crash-saved local download position beats an older outbox entry', () async {
+    final t0 = DateTime(2026, 11, 12, 9, 0, 0);
+    await queue.enqueueProgress(ProgressUpdate(
+      episodeId: 101,
+      userId: 42,
+      isYoutube: false,
+      position: 120,
+      at: t0,
+    ));
+    when(() => audio.findDownloadedEpisode(any())).thenAnswer(
+      (_) async => buildEpisode(
+        guid: 'pinepods_101',
+        position: 145000,
+        lastUpdated: t0.add(const Duration(seconds: 15)),
+      )..filepath = '/tmp',
+    );
+
+    await service.playPinepodsEpisode(pinepodsEpisode: buildPinepodsEpisode(listenDuration: 60));
+
+    expect(playedEpisode().position, 145000);
   });
 }

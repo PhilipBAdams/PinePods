@@ -1,17 +1,21 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:pinepods_mobile/entities/downloadable.dart';
 import 'package:pinepods_mobile/repository/repository.dart';
 import 'package:pinepods_mobile/services/audio/native_audio_player_service.dart';
 import 'package:pinepods_mobile/services/settings/settings_service.dart';
 import '../../support/factories.dart';
+import '../../support/in_memory_repository.dart';
 
 class MockRepository extends Mock implements Repository {}
 
 class MockSettings extends Mock implements SettingsService {}
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   for (final resume in [false, true]) {
     testWidgets('resume=$resume starts at the episode position only when resuming', (
       tester,
@@ -103,4 +107,66 @@ void main() {
     expect(service.playPosition.value.position, const Duration(milliseconds: 90000));
     await tester.pump(const Duration(milliseconds: 1));
   });
+
+  test(
+    'playing a local download wrapper updates the pinepods_<id> row without leaving a URL duplicate',
+    () async {
+      final tmpDir = Directory.systemTemp.createTempSync('pinepods_dl_test_');
+      addTearDown(() => tmpDir.deleteSync(recursive: true));
+      File('${tmpDir.path}/ep101.mp3').writeAsBytesSync(const [1, 2, 3, 4]);
+
+      final repository = newInMemoryRepository();
+      final downloadRow = await repository.saveEpisode(
+        buildEpisode(
+          guid: 'pinepods_101',
+          downloadState: DownloadState.downloaded,
+          downloadPercentage: 100,
+          filepath: tmpDir.path,
+          filename: 'ep101.mp3',
+          position: 0,
+        ),
+      );
+
+      final settings = MockSettings();
+      when(() => settings.settingsListener).thenAnswer((_) => const Stream.empty());
+      when(() => settings.playbackSpeed).thenReturn(1.0);
+      when(() => settings.trimSilence).thenReturn(false);
+      when(() => settings.volumeBoost).thenReturn(false);
+      when(() => settings.fastForwardInterval).thenReturn(30);
+      when(() => settings.rewindInterval).thenReturn(10);
+      when(() => settings.pauseForInterruptions).thenReturn(true);
+
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(NativeAudioPlayerService.platform, (call) async {
+        if (call.method == 'getPosition') return 185000;
+        return null;
+      });
+      const events = MethodChannel('com.pinepods/audio_events');
+      messenger.setMockMethodCallHandler(events, (_) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(NativeAudioPlayerService.platform, null);
+        messenger.setMockMethodCallHandler(events, null);
+      });
+
+      final service = NativeAudioPlayerService(repository: repository, settingsService: settings);
+      await pumpEventQueue();
+
+      // Transient wrapper built by PinepodsAudioService: guid is the feed URL.
+      final playbackWrapper = buildEpisode(
+        guid: 'https://example.com/ep101.mp3',
+        downloadState: DownloadState.downloaded,
+        filepath: downloadRow.filepath,
+        filename: downloadRow.filename,
+        position: 0,
+      );
+
+      await service.playEpisode(episode: playbackWrapper, resume: true);
+      await service.pause();
+      await pumpEventQueue();
+
+      final updated = await repository.findEpisodeByGuid('pinepods_101');
+      expect(updated?.position, 185000);
+      expect(await repository.findEpisodeByGuid('https://example.com/ep101.mp3'), isNull);
+    },
+  );
 }

@@ -1062,8 +1062,46 @@ class NativeAudioPlayerService extends AudioPlayerService {
 
   Future<void> _persist(Episode episode) {
     return _persistChain = _persistChain
-        .then((_) => repository.saveEpisode(episode))
+        .then((_) => _saveEpisodeOrDownloadRecord(episode))
         .then((_) {}, onError: (Object e) => log.warning('Failed to save episode locally: $e'));
+  }
+
+  ({Episode wrapper, List<String> matchedGuids})? _activeDownloadRowCache;
+
+  /// Transient playback wrappers for local downloads carry the feed URL as
+  /// their guid (so episode cards match nowPlaying), while the real download
+  /// row in Sembast is keyed by `pinepods_<id>`. Route position and completion
+  /// updates onto the matching download row(s) instead of writing a duplicate
+  /// URL-keyed artifact row that startup cleanup deletes.
+  Future<void> _saveEpisodeOrDownloadRecord(Episode episode) async {
+    if (episode.downloadState == DownloadState.downloaded &&
+        !episode.guid.startsWith('pinepods_')) {
+      final cached = _activeDownloadRowCache;
+      final List<String> matchedGuids;
+      if (cached != null && identical(cached.wrapper, episode)) {
+        matchedGuids = cached.matchedGuids;
+      } else {
+        final pinepodsRows = await repository.findPinepodsEpisodes();
+        final matches = findStaleDownloadRecords(
+          pinepodsRows,
+          filepath: episode.filepath,
+          filename: episode.filename,
+        );
+        matchedGuids = {for (final m in matches) m.guid}.toList();
+        _activeDownloadRowCache = (wrapper: episode, matchedGuids: matchedGuids);
+      }
+      if (matchedGuids.isNotEmpty) {
+        for (final guid in matchedGuids) {
+          final row = await repository.findEpisodeByGuid(guid);
+          if (row == null) continue;
+          row.position = episode.position;
+          row.played = episode.played;
+          await repository.saveEpisode(row);
+        }
+        return;
+      }
+    }
+    await repository.saveEpisode(episode);
   }
 
   void _performBackgroundSync() async {
