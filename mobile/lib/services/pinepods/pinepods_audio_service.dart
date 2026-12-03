@@ -173,16 +173,37 @@ class PinepodsAudioService {
   }
 
   /// Where to resume [episode], in seconds: progress made on this device that
-  /// the server doesn't have yet, else [serverPosition] when one was fetched,
-  /// else what the (possibly stale) list data says. A position at the very end
-  /// starts the episode over.
-  Future<double> _resolveResumePosition(PinepodsEpisode episode, {double? serverPosition}) async {
+  /// the server doesn't have yet (including a newer local download crash-save),
+  /// else [serverPosition] when one was fetched, else the furthest of the local
+  /// download row and the list data. A position at the very end starts over.
+  Future<double> _resolveResumePosition(
+    PinepodsEpisode episode, {
+    double? serverPosition,
+    Episode? localDownload,
+  }) async {
     final duration = episode.episodeDuration.toDouble();
     final pending = await _actionQueue?.pendingProgress(episode.episodeId, episode.isYoutube);
     if (pending != null) {
+      final localSavedAt = localDownload?.lastUpdated;
+      if (localDownload != null &&
+          !localDownload.played &&
+          localDownload.position > 0 &&
+          localSavedAt != null &&
+          localSavedAt.isAfter(pending.observedAt)) {
+        return resumeFrom(localDownload.position / 1000.0, duration);
+      }
       return pending.finished ? 0 : resumeFrom(pending.position ?? 0, duration);
     }
-    return resumeFrom(serverPosition ?? (episode.listenDuration ?? 0).toDouble(), duration);
+    if (serverPosition != null) {
+      return resumeFrom(serverPosition, duration);
+    }
+    if (episode.completed) return 0;
+    final listSec = (episode.listenDuration ?? 0).toDouble();
+    if (localDownload != null && !localDownload.played) {
+      final localSec = localDownload.position / 1000.0;
+      return resumeFrom(localSec > listSec ? localSec : listSec, duration);
+    }
+    return resumeFrom(listSec, duration);
   }
 
   /// How long a streamed start waits for the server's resume position and
@@ -278,7 +299,10 @@ class PinepodsAudioService {
         localEpisode.transcriptId = localDownload.transcriptId;
         log.info('Playing local download for episode $episodeId (offline fast path)');
 
-        final initialPosition = startAt ?? (resume ? await _resolveResumePosition(pinepodsEpisode) : 0.0);
+        final initialPosition = startAt ??
+            (resume
+                ? await _resolveResumePosition(pinepodsEpisode, localDownload: localDownload)
+                : 0.0);
         if (resume || startAt != null) localEpisode.position = (initialPosition * 1000).round();
 
         await _audioPlayerService.playEpisode(episode: localEpisode, resume: resume || startAt != null, playbackSpeed: null);

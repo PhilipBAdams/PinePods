@@ -20,6 +20,7 @@ import 'package:pinepods_mobile/ui/pinepods/people/add_people_sheet.dart';
 import 'package:pinepods_mobile/ui/pinepods/people/people_widgets.dart';
 import 'package:pinepods_mobile/ui/utils/player_utils.dart';
 import 'package:pinepods_mobile/ui/utils/local_download_utils.dart';
+import 'package:pinepods_mobile/ui/utils/position_utils.dart';
 import 'package:pinepods_mobile/ui/utils/action_guard.dart';
 import 'package:pinepods_mobile/ui/utils/artwork_colors.dart';
 import 'package:pinepods_mobile/ui/widgets/lazy_network_image.dart';
@@ -239,6 +240,24 @@ class _PinepodsEpisodeDetailsState extends State<PinepodsEpisodeDetails> {
     );
   }
 
+  Future<PinepodsEpisode> _latched(PinepodsEpisode e) async {
+    if (!mounted) return e;
+    try {
+      final userId = _userId ??
+          Provider.of<SettingsBloc>(context, listen: false).currentSettings.pinepodsUserId ??
+          0;
+      return (await PositionUtils.enrichEpisodesWithBestPositions(
+        context,
+        _pinepodsService,
+        [e],
+        userId,
+      ))
+          .first;
+    } catch (_) {
+      return e;
+    }
+  }
+
   Future<void> _loadEpisodeDetails() async {
     setState(() {
       _isLoading = true;
@@ -254,6 +273,8 @@ class _PinepodsEpisodeDetailsState extends State<PinepodsEpisodeDetails> {
           settings.pinepodsUserId == null) {
         // No server connection: still show the episode we were given (e.g. a
         // local download opened while offline) rather than an error page.
+        if (_episode != null) _episode = await _latched(_episode!);
+        if (!mounted) return;
         setState(() {
           _isLoading = false;
         });
@@ -277,14 +298,18 @@ class _PinepodsEpisodeDetailsState extends State<PinepodsEpisodeDetails> {
       );
 
       if (episodeDetails != null) {
+        final latched = await _latched(episodeDetails);
+        if (!mounted) return;
         setState(() {
-          _episode = episodeDetails;
+          _episode = latched;
           _isLoading = false;
         });
         _resolveArtColor();
       } else {
         // Metadata unavailable: fall back to the episode passed in so the page
         // (and playback of a local download) still works.
+        if (_episode != null) _episode = await _latched(_episode!);
+        if (!mounted) return;
         setState(() {
           _isLoading = false;
         });
@@ -292,6 +317,8 @@ class _PinepodsEpisodeDetailsState extends State<PinepodsEpisodeDetails> {
     } catch (e) {
       // Likely offline. Keep the initial episode so local downloads remain
       // playable; only surface an error if we have nothing to show.
+      if (_episode != null) _episode = await _latched(_episode!);
+      if (!mounted) return;
       setState(() {
         if (_episode == null) {
           _errorMessage = L.of(context)!.error_loading_episode_details(e.toString());
