@@ -84,11 +84,18 @@ class _PinepodsHomeState extends State<PinepodsHome> {
 
   void _onConnectivityChanged() {
     if (!mounted) return;
+    if (ConnectivityService.instance.isOffline && _isLoading && _homeData == null) {
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'offline'; // i18n-ignore
+      });
+      return;
+    }
     final recovered = !ConnectivityService.instance.isOffline &&
         !_isLoading &&
         (_errorMessage.isNotEmpty || _homeData == null);
     if (recovered) {
-      _loadHomeContent();
+      _loadHomeContent(forceNetwork: true);
     }
   }
 
@@ -175,7 +182,7 @@ class _PinepodsHomeState extends State<PinepodsHome> {
     ).then((_) => _refreshHomeContentSilently());
   }
 
-  Future<void> _loadHomeContent() async {
+  Future<void> _loadHomeContent({bool forceNetwork = false}) async {
     final settingsBloc = Provider.of<SettingsBloc>(context, listen: false);
     final settings = settingsBloc.currentSettings;
 
@@ -184,6 +191,14 @@ class _PinepodsHomeState extends State<PinepodsHome> {
         settings.pinepodsUserId == null) {
       setState(() {
         _errorMessage = L.of(context)!.not_connected_connect_in_settings;
+        _isLoading = false;
+      });
+      return;
+    }
+
+    if (!forceNetwork && ConnectivityService.instance.isOffline && _homeData == null) {
+      setState(() {
+        _errorMessage = 'offline'; // i18n-ignore
         _isLoading = false;
       });
       return;
@@ -647,7 +662,7 @@ class _PinepodsHomeState extends State<PinepodsHome> {
   }
 
   /// Switch the bottom-nav selection to the Downloads tab (the full offline
-  /// library). No-op if the user has removed Downloads from their tab bar.
+  /// library), or push it directly if the user removed Downloads from the bar.
   void _goToDownloads() {
     final pager = Provider.of<PagerBloc>(context, listen: false);
     final order = Provider.of<SettingsBloc>(context, listen: false)
@@ -656,6 +671,16 @@ class _PinepodsHomeState extends State<PinepodsHome> {
     final idx = order.indexOf('Downloads');
     if (idx >= 0) {
       pager.changePage(idx);
+    } else {
+      Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (context) => Scaffold(
+            appBar: AppBar(title: Text(L.of(context)!.downloads)),
+            body: const CustomScrollView(slivers: [PinepodsDownloads()]),
+          ),
+        ),
+      );
     }
   }
 
@@ -783,7 +808,7 @@ class _PinepodsHomeState extends State<PinepodsHome> {
           OutlinedButton.icon(
             onPressed: () {
               ConnectivityService.instance.refresh();
-              _loadHomeContent();
+              _loadHomeContent(forceNetwork: true);
             },
             icon: const Icon(PhosphorIconsRegular.arrowClockwise),
             label: Text(L.of(context)!.retry_connection),
@@ -885,9 +910,20 @@ class _PinepodsHomeState extends State<PinepodsHome> {
     return SliverList(
       delegate: SliverChildListDelegate([
         if (_isLoading)
-          const Padding(
-            padding: EdgeInsets.all(48.0),
-            child: Center(child: CircularProgressIndicator()),
+          Padding(
+            padding: const EdgeInsets.all(48.0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const CircularProgressIndicator(),
+                const SizedBox(height: 24),
+                TextButton.icon(
+                  onPressed: _goToDownloads,
+                  icon: const Icon(PhosphorIconsRegular.downloadSimple),
+                  label: Text(L.of(context)!.go_to_downloads),
+                ),
+              ],
+            ),
           )
         else if (_errorMessage.isNotEmpty)
           if (_errorMessage.isServerConnectionError ||
@@ -896,7 +932,8 @@ class _PinepodsHomeState extends State<PinepodsHome> {
           else
             ServerErrorPage(
               errorMessage: _errorMessage,
-              onRetry: _loadHomeContent,
+              onRetry: () => _loadHomeContent(forceNetwork: true),
+              onGoToDownloads: _goToDownloads,
               title: L.of(context)!.home_unavailable,
               subtitle: L.of(context)!.failed_to_load_home,
             )

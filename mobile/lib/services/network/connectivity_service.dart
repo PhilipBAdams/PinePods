@@ -34,6 +34,7 @@ class ConnectivityService extends ChangeNotifier {
   bool _isOnline = true;
   bool _serverReachable = true;
   bool _subscribed = false;
+  int _refreshGeneration = 0;
   String? Function()? _serverUrlProvider;
   StreamSubscription<List<ConnectivityResult>>? _sub;
 
@@ -67,6 +68,7 @@ class ConnectivityService extends ChangeNotifier {
   /// Re-evaluate connectivity + server reachability and notify listeners on any
   /// change. Never throws.
   Future<void> refresh() async {
+    final generation = ++_refreshGeneration;
     bool online;
     try {
       final results = await Connectivity().checkConnectivity();
@@ -76,6 +78,8 @@ class ConnectivityService extends ChangeNotifier {
       // decide — this avoids falsely forcing offline mode.
       online = true;
     }
+
+    if (generation != _refreshGeneration) return;
 
     var reachable = false;
     if (online) {
@@ -91,6 +95,8 @@ class ConnectivityService extends ChangeNotifier {
         }
       }
     }
+
+    if (generation != _refreshGeneration) return;
 
     if (online != _isOnline || reachable != _serverReachable) {
       _isOnline = online;

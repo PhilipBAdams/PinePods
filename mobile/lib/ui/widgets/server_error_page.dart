@@ -1,11 +1,16 @@
 // lib/ui/widgets/server_error_page.dart
 import 'package:flutter/material.dart';
+import 'package:pinepods_mobile/bloc/settings/settings_bloc.dart';
+import 'package:pinepods_mobile/bloc/ui/pager_bloc.dart';
 import 'package:pinepods_mobile/ui/icons/phosphor_icons.dart';
 import 'package:pinepods_mobile/l10n/L.dart';
+import 'package:pinepods_mobile/ui/pinepods/downloads.dart';
+import 'package:provider/provider.dart';
 
 class ServerErrorPage extends StatelessWidget {
   final String? errorMessage;
   final VoidCallback? onRetry;
+  final VoidCallback? onGoToDownloads;
   final String? title;
   final String? subtitle;
   final bool showLogo;
@@ -14,10 +19,36 @@ class ServerErrorPage extends StatelessWidget {
     Key? key,
     this.errorMessage,
     this.onRetry,
+    this.onGoToDownloads,
     this.title,
     this.subtitle,
     this.showLogo = true,
   }) : super(key: key);
+
+  void _openDownloads(BuildContext context) {
+    if (onGoToDownloads != null) {
+      onGoToDownloads!();
+      return;
+    }
+    try {
+      final pager = Provider.of<PagerBloc>(context, listen: false);
+      final settings = Provider.of<SettingsBloc?>(context, listen: false)?.currentSettings;
+      final idx = settings?.bottomBarOrder.indexOf('Downloads') ?? -1;
+      if (idx >= 0) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        pager.changePage(idx);
+        return;
+      }
+    } catch (_) {}
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => Scaffold(
+          appBar: AppBar(title: Text(L.of(context)!.downloads)),
+          body: const CustomScrollView(slivers: [PinepodsDownloads()]),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -181,7 +212,7 @@ class ServerErrorPage extends StatelessWidget {
           const SizedBox(height: 32),
 
           // Action Buttons
-          if (onRetry != null)
+          if (onRetry != null) ...[
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
@@ -193,6 +224,19 @@ class ServerErrorPage extends StatelessWidget {
                 ),
               ),
             ),
+            const SizedBox(height: 12),
+          ],
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: () => _openDownloads(context),
+              icon: const Icon(PhosphorIconsRegular.downloadSimple),
+              label: Text(L.of(context)!.go_to_downloads),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -215,6 +259,7 @@ class ServerErrorPage extends StatelessWidget {
 class SliverServerErrorPage extends StatelessWidget {
   final String? errorMessage;
   final VoidCallback? onRetry;
+  final VoidCallback? onGoToDownloads;
   final String? title;
   final String? subtitle;
   final bool showLogo;
@@ -223,6 +268,7 @@ class SliverServerErrorPage extends StatelessWidget {
     Key? key,
     this.errorMessage,
     this.onRetry,
+    this.onGoToDownloads,
     this.title,
     this.subtitle,
     this.showLogo = true,
@@ -235,6 +281,7 @@ class SliverServerErrorPage extends StatelessWidget {
       child: ServerErrorPage(
         errorMessage: errorMessage,
         onRetry: onRetry,
+        onGoToDownloads: onGoToDownloads,
         title: title,
         subtitle: subtitle,
         showLogo: showLogo,
