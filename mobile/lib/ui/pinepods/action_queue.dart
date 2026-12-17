@@ -87,6 +87,8 @@ class _ActionQueueState extends State<ActionQueue> {
       case PendingActionType.removeSaved:
         return PhosphorIconsFill.bookmarkSimple;
       case PendingActionType.queue:
+      case PendingActionType.unqueue:
+      case PendingActionType.reorderQueue:
         return PhosphorIconsRegular.queue;
     }
   }
