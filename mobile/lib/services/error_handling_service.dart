@@ -1,4 +1,5 @@
 // lib/services/error_handling_service.dart
+import 'dart:async';
 import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:pinepods_mobile/l10n/L.dart';
@@ -15,11 +16,14 @@ class ErrorHandlingService {
     if (error is SocketException) return true;
     if (error is HttpException) return true;
     if (error is http.ClientException) return true;
+    if (error is TimeoutException) return true;
     
     // Check for common connection error patterns
     final connectionErrorPatterns = [
       'connection refused',
       'connection timeout',
+      'timeoutexception',
+      'timed out',
       'connection failed',
       'network is unreachable',
       'no route to host',

@@ -54,6 +54,7 @@ class PinepodsHome extends StatefulWidget {
 
 class _PinepodsHomeState extends State<PinepodsHome> {
   bool _isLoading = true;
+  int _loadGeneration = 0;
   String _errorMessage = '';
   HomeOverview? _homeData;
   PlaylistResponse? _playlistData;
@@ -84,6 +85,13 @@ class _PinepodsHomeState extends State<PinepodsHome> {
 
   void _onConnectivityChanged() {
     if (!mounted) return;
+    if (ConnectivityService.instance.isOffline && _isLoading && _homeData == null) {
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'offline'; // i18n-ignore
+      });
+      return;
+    }
     final recovered = !ConnectivityService.instance.isOffline &&
         !_isLoading &&
         (_errorMessage.isNotEmpty || _homeData == null);
@@ -189,6 +197,16 @@ class _PinepodsHomeState extends State<PinepodsHome> {
       return;
     }
 
+    final loadId = ++_loadGeneration;
+
+    if (ConnectivityService.instance.isOffline && _homeData == null) {
+      setState(() {
+        _errorMessage = 'offline'; // i18n-ignore
+        _isLoading = false;
+      });
+      return;
+    }
+
     setState(() {
       _isLoading = true;
       _errorMessage = '';
@@ -237,13 +255,16 @@ class _PinepodsHomeState extends State<PinepodsHome> {
         _pinepodsService.getPlaylists(settings.pinepodsUserId!),
       ]);
 
+      if (!mounted || loadId != _loadGeneration) return;
       setState(() {
         _homeData = futures[0] as HomeOverview;
         _playlistData = futures[1] as PlaylistResponse;
+        _errorMessage = '';
         _isLoading = false;
       });
       _loadCollections(settings.pinepodsUserId!);
     } catch (e) {
+      if (!mounted || loadId != _loadGeneration) return;
       setState(() {
         _errorMessage = L.of(context)!.error_loading_home(e.toString());
         _isLoading = false;
@@ -781,8 +802,13 @@ class _PinepodsHomeState extends State<PinepodsHome> {
           ),
           const SizedBox(height: 8),
           OutlinedButton.icon(
-            onPressed: () {
-              ConnectivityService.instance.refresh();
+            onPressed: () async {
+              setState(() {
+                _isLoading = true;
+                _errorMessage = '';
+              });
+              await ConnectivityService.instance.refresh();
+              if (!mounted) return;
               _loadHomeContent();
             },
             icon: const Icon(PhosphorIconsRegular.arrowClockwise),
